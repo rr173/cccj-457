@@ -6,6 +6,7 @@ Run:  python3 server.py --host 127.0.0.1 --port 8080 --state council_state.json
 from __future__ import annotations
 
 import json
+import os
 import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -53,6 +54,12 @@ INDEX = {
         "GET  /cases/{case_id}/motions/{motion_id}/result",
         "POST /cases/{case_id}/sessions/{session_id}/motions",
         "GET  /cases/{case_id}/sessions/{session_id}/motions",
+        "POST /cases/{case_id}/publications/drafts",
+        "GET  /cases/{case_id}/publications/drafts",
+        "GET  /cases/{case_id}/publications/drafts/{draft_id}",
+        "POST /cases/{case_id}/publications/drafts/{draft_id}/send",
+        "POST /cases/{case_id}/publications/drafts/{draft_id}/continue",
+        "POST /cases/{case_id}/publications/drafts/{draft_id}/withdraw",
         "POST /clock",
         "GET  /clock",
     ],
@@ -161,6 +168,19 @@ class App:
              self.post_session_motion),
             ("GET", re.compile(r"^/cases/([^/]+)/sessions/([^/]+)/motions$"),
              lambda body, cid, sid: (*self.svc.list_motions(cid, session_id=sid), {})),
+            # -- decision publication / gazette workflow -------------------
+            ("POST", re.compile(r"^/cases/([^/]+)/publications/drafts$"),
+             self.post_pub_draft),
+            ("GET", re.compile(r"^/cases/([^/]+)/publications/drafts$"),
+             lambda body, cid: (*self.svc.pub.list_drafts(cid), {})),
+            ("GET", re.compile(r"^/cases/([^/]+)/publications/drafts/([^/]+)$"),
+             lambda body, cid, did: (*self.svc.pub.draft_detail(cid, did), {})),
+            ("POST", re.compile(r"^/cases/([^/]+)/publications/drafts/([^/]+)/send$"),
+             self.post_pub_send),
+            ("POST", re.compile(r"^/cases/([^/]+)/publications/drafts/([^/]+)/continue$"),
+             self.post_pub_continue),
+            ("POST", re.compile(r"^/cases/([^/]+)/publications/drafts/([^/]+)/withdraw$"),
+             self.post_pub_withdraw),
             ("GET", re.compile(r"^/representatives/([^/]+)/occupancy$"),
              lambda body, rid: (*self.svc.representative_occupancy(rid), {})),
         ]
@@ -272,6 +292,27 @@ class App:
             "/cases/%s/motions/%s/seal" % (cid, mid), body,
             lambda p, op: self.svc.seal_motion(cid, mid, p, op))
 
+    # -- decision publication (决定刊发 / 续办 / 撤回) ----------------------
+
+    def post_pub_draft(self, body, cid):
+        return self._mutation("/cases/%s/publications/drafts" % cid, body,
+                              lambda p, op: self.svc.pub.prepare_draft(cid, p, op))
+
+    def post_pub_send(self, body, cid, did):
+        return self._mutation(
+            "/cases/%s/publications/drafts/%s/send" % (cid, did), body,
+            lambda p, op: self.svc.pub.send_draft(cid, did, op))
+
+    def post_pub_continue(self, body, cid, did):
+        return self._mutation(
+            "/cases/%s/publications/drafts/%s/continue" % (cid, did), body,
+            lambda p, op: self.svc.pub.continue_draft(cid, did, op))
+
+    def post_pub_withdraw(self, body, cid, did):
+        return self._mutation(
+            "/cases/%s/publications/drafts/%s/withdraw" % (cid, did), body,
+            lambda p, op: self.svc.pub.withdraw_draft(cid, did, op, p))
+
     def post_clock(self, body):
         if body.get("op_id") is not None:
             return self._mutation("/clock", body, lambda p, op: self.svc.advance_clock(p))
@@ -335,8 +376,8 @@ class Server(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
-def make_server(host, port, state_path):
-    svc = Service(state_path)
+def make_server(host, port, state_path, gazette_url=None):
+    svc = Service(state_path, gazette_url=gazette_url)
     app = App(svc)
     handler = type("BoundHandler", (Handler,), {"app": app})
     return Server((host, port), handler), app
@@ -350,10 +391,22 @@ def main():
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--state", default="council_state.json",
                         help="JSON state file (created on first write)")
+    parser.add_argument("--gazette-url",
+                        default=os.environ.get("COUNCIL_GAZETTE_URL",
+                                               "http://127.0.0.1:8090"),
+                        help="base URL of the independent gazette registry")
+    parser.add_argument("--port-file", default=None,
+                        help="write the actual bound port here (useful with --port 0)")
     args = parser.parse_args()
-    httpd, app = make_server(args.host, args.port, args.state)
-    print("council backend listening on http://%s:%d  (state=%s, now=%d)"
-          % (args.host, args.port, args.state, app.svc.state["now"]))
+    httpd, app = make_server(args.host, args.port, args.state,
+                             gazette_url=args.gazette_url)
+    actual_port = httpd.server_address[1]
+    if args.port_file:
+        with open(args.port_file, "w", encoding="utf-8") as fh:
+            fh.write(str(actual_port))
+    print("council backend listening on http://%s:%d  (state=%s, now=%d, gazette=%s)"
+          % (args.host, actual_port, args.state, app.svc.state["now"],
+             app.svc.pub.client.base), flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

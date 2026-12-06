@@ -2,27 +2,51 @@
 
 本地模拟的 Python HTTP 后端（仅标准库，无第三方依赖）。办事员据布告栏张贴证据
 关闭各片区的意见收件窗口；证据经补正后，不再能证明达标的窗口自动恢复收件。
+另有**独立进程**的本地模拟**公报簿**（`gazette_server.py`）：议事会把已封票且
+通过的动议拟成决定草稿送刊，公报簿收录后分配正式刊号，回执丢失/送撤交错/服务
+重启时凭草稿号续办与核实（见文末「决定刊发与公报簿」）。
 
 ## 运行
 
+议事会服务：
+
 ```bash
 cd council
-python3 server.py --host 127.0.0.1 --port 8080 --state council_state.json
+python3 server.py --host 127.0.0.1 --port 8080 --state council_state.json \
+  --gazette-url http://127.0.0.1:8090
+```
+
+公报簿（**独立 HTTP 进程、独立状态文件，可与议事会分别重启**）：
+
+```bash
+cd council
+python3 gazette_server.py --host 127.0.0.1 --port 8090 --state gazette_state.json
 ```
 
 - 状态在每次成功变更后原子写入 `--state` 指定的 JSON 文件，重启后自动续办。
-- 所有请求/响应均为 JSON。所有**写**请求必须带 `op_id`（幂等键，见下）。
+- 所有请求/响应均为 JSON。所有**写**请求必须带 `op_id`（幂等键，见下）；
+  跨服务的刊发/撤回另以 `draft_id`（草稿号）为自然幂等键。
 - 业务时钟为全局整数分钟，用 `POST /clock` 推进（只能向前）。
 
 ## 测试与可复跑示例
 
 ```bash
 cd council
-python3 -m unittest test_core test_api test_reschedule test_motions   # 单元 + 端到端 + 改签联动 + 动议表决
+python3 -m unittest test_core test_api test_reschedule test_motions test_publication   # 单元 + 端到端 + 改签联动 + 动议表决 + 决定刊发/公报簿
 python3 demo.py                          # 完整旁白式示例（开案→补报→停收→录入→更正→重启）
 python3 demo_hearings.py                 # 听证场次→初始席位→整组互换邀请→答复/改选→拒绝/重启
 python3 demo_motions.py                  # 动议表决→委托链→撤回失效→环拒绝→改票→封票复核→重启
+python3 demo_publication.py              # 决定刊发：公报簿收录后应答丢失→两端分别重启→凭草稿号续办查回同一刊号
 ```
+
+`demo_publication.py` 以真实子进程启动公报簿与议事会（各自临时状态文件与端口），
+全程演示：备稿（草稿号绑定内容、首次刊号留空）→ 武装「收录后丢应答」故障 →
+送刊得到「待核实」→ 直接查公报簿确认已收录 `GZ-pub-demo-001` → 分别重启公报簿
+与议事会 → 重启后凭原草稿号续办查回**同一刊号** → 更正新刊（002）、旧刊按原号
+可查 → 同一前刊两个草稿只收录一个（003）→ 撤回确认后迟到送刊被拒 → 对已收录
+草稿申请撤回时告知原刊号。脚本结束自动清理子进程，退出码 0 并打印
+`DEMO_OK draft=D-LOST issue=GZ-pub-demo-001 ...`；`test_publication.py` 中的
+`DemoScriptTest` 会反复运行该脚本确保可复跑。
 
 `demo_motions.py` 覆盖：场次进行中开设动议并冻结该场确认席位名册（法定参投席数
 1..名册席数）、多级委托链（R1→R2→R3 链尾代投多席）、中文/英文票决选项、成环
@@ -241,6 +265,13 @@ python3 demo_motions.py                  # 动议表决→委托链→撤回失�
 | POST | `/cases/{cid}/motions/{mid}/seal` | 封票并保存名册/票记录/结果（别名 `/close`；重复封票返回同一快照） |
 | GET | `/cases/{cid}/motions/{mid}/seal` / `.../result` | 取回封票依据快照 / 最终结论与计票 |
 | POST/GET | `/cases/{cid}/sessions/{sid}/motions` | 按场次开设 / 列出该场动议（路径场次号优先） |
+| POST | `/cases/{cid}/publications/drafts` | 备稿 `{draft_id?,motion_ids:[...],body,expected_previous_issue_no?}`（首次刊号留空；草稿号绑定内容；动议须已封票且通过） |
+| GET | `/cases/{cid}/publications/drafts` / `.../drafts/{did}` | 草稿列表（办理状态摘要）/ 草稿详情（尝试记录、事件、原刊号与刊号快照） |
+| POST | `/cases/{cid}/publications/drafts/{did}/send` | 送刊：调用公报簿收录；应答丢失时返回 `202 pending_verification`（待核实） |
+| POST | `/cases/{cid}/publications/drafts/{did}/continue` | 续办：凭草稿号向公报簿查明并落定最终结果（重启后用它恢复） |
+| POST | `/cases/{cid}/publications/drafts/{did}/withdraw` | 申请撤回草稿；已收录时返回 `already_published` 与原刊号 |
+
+公报簿（独立进程，默认 `http://127.0.0.1:8090`）接口见下文「决定刊发与公报簿」一节。
 
 ### 示例（curl）
 
@@ -411,12 +442,192 @@ S1 后参投 3 达到法定 3 席且赞成 3 > 反对 0，`passed=true`；第 8 
 可复跑的完整旁白示例（含重启续办与重放、第二个动议的独立名册）：
 `python3 demo_motions.py`（每次使用全新临时状态文件）。
 
+## 决定刊发与公报簿（跨进程工作流）
+
+议事会通过动议并封票后，办事员把正式决定送到**公报簿**收录；公报簿收录后决定
+才生效。系统由两个**各自持久化、可分别重启**的 HTTP 进程组成：
+
+| 进程 | 文件 | 默认地址 | 状态文件 | 职责 |
+| --- | --- | --- | --- | --- |
+| 议事会服务 | `server.py` + `core.py` + `publication.py` | `127.0.0.1:8080` | `council_state.json` | 案件/动议/封票；持有草稿与办理状态；作为公报簿的客户端 |
+| 公报簿 | `gazette_server.py` + `gazette_core.py` | `127.0.0.1:8090` | `gazette_state.json` | 每案一份现行决定与完整历史刊号链；刊号分配；收录/撤回仲裁 |
+
+议事会用 `--gazette-url`（或环境变量 `COUNCIL_GAZETTE_URL`）指向公报簿。公报簿
+不依赖议事会进程，重启公报簿不影响议事会；议事会重启后凭持久化的草稿号即可续办。
+
+### 草稿与刊号规则
+
+- **备稿** `POST /cases/{cid}/publications/drafts`：给出 `draft_id`（可省略，自动
+  生成 `DRAFT-n`）、`motion_ids`（该案**一份或多份已封票且 `result.passed=true`**
+  的动议；缺封票 `409 motion_not_sealed`、封票未通过 `409 motion_not_passed`、
+  未知动议 `404 no_such_motion`）、公开正文 `body`（也接受 `public_text` 等别名）、
+  `expected_previous_issue_no`（预计替换的现行刊号；**首次刊发传 `null`/空串或
+  省略**）。草稿号与这一份内容（动议清单+正文+预期前刊）做指纹绑定：同号同内容
+  重放返回同一草稿；同号不同内容 `409 draft_id_conflict`。备稿时冻结各动议的
+  来源快照（编号、标题、正文、封票分钟、计票结论），随收录请求送交公报簿。
+- **刊号**：公报簿按案顺序编号 `GZ-{case_id}-{seq:03d}`（如 `GZ-case-001`），
+  全局另有单调 `commit_seq`。每案 `current[case_id]` 指向唯一现行刊号；旧刊记录
+  保留，状态置 `superseded` 并记 `superseded_by`，仍可按原刊号完整查阅。
+- **收录的前刊校验**：公报簿在全局锁内原子提交，收录时草稿绑定的
+  `expected_previous_issue_no` 必须等于该案**当时**的现行刊号——首次刊发要求
+  当前无刊；更正稿必须绑定备稿时的现行刊。不符则整次拒绝
+  `409 previous_issue_mismatch`，响应给出 `expected_previous_issue_no`、
+  `actual_current_issue_no` 与 `current_issue`，不产生刊号。因此**两个基于同一
+  前刊的不同草稿至多收录一个**：先提交者把现行指针推进到新刊，后到者绑定的旧前
+  刊不再匹配。
+- **收录成功**返回 `201 {included:true, issue_no, issue}`；刊号记录保存
+  `body`（公开正文）、`motion_sources`（动议来源与封票通过结果）、
+  `previous_issue_no`（匹配上的前一刊号；首次为 `null`）、`draft_id` 并更新现行
+  决定。同一 `draft_id` 在公报簿是自然幂等键：重复收录请求返回**同一刊号**
+  （`already_included:true`），即使该刊后来已被更正替代，该草稿也永远只对应这
+  一个正式刊号。
+- **更正**：对现行刊不满意时，按当前现行刊号另备一份新草稿（新草稿号）送刊，
+  产生下一刊；旧刊不删除、不改写，读者按原刊号仍可查阅原文。
+
+### 草稿办理状态机（议事会侧持久化）
+
+```
+prepared 备稿完成
+   │ send 送刊
+   ├─ 公报簿明确收录(200/201) ──────────────► published 已收录（存 issue_no/issue）
+   ├─ 公报簿明确撤回拒绝(409 draft_withdrawn) ► withdrawn 已撤回
+   ├─ 公报簿明确前刊不符(409 mismatch) ─────► previous_mismatch 前刊不符（终态）
+   └─ 连接中断/重置/超时/应答损坏（结果未知）─► pending_verification 待核实（202）
+                                                     │ continue 续办（查公报簿草稿记录）
+                     ┌──────────────────────────────────┼───────────────────────────┐
+                     ▼ included                       ▼ withdrawn                 ▼ unknown（重放未落地的送刊/撤回）
+                published                          withdrawn                 重新送刊或重发撤回
+```
+
+- 送刊 `POST .../drafts/{did}/send`：首次尝试收录；对 `prepared` 与
+  `pending_verification` 草稿都安全（公报簿按草稿号幂等）。网络层歧义时不臆测
+  结果，落库为 `pending_verification` 并返回 **HTTP 202** 与中文提示；每次尝试
+  记入 `attempts`（含 `RemoteDisconnected`/`Connection refused`/超时等错误类型），
+  状态变迁记入 `events`。
+- 续办 `POST .../drafts/{did}/continue`（**重启后的主恢复入口，只凭草稿号**）：
+  先 `GET 公报簿 /gazette/drafts/{did}` 取权威结果——`included` 则确认
+  `published` 并查回刊号（`confirmed.via="verification"`）；`withdrawn` 则确认
+  `withdrawn`；`unknown` 说明此前写请求可能根本没到达，按草稿未决意图重放
+  （曾申请撤回则重发撤回，否则重发送刊；两者在公报簿均幂等）。公报簿仍不可达时
+  保持 `pending_verification` 并再次返回 202。已终态草稿续办直接返回当前结果。
+- 撤回 `POST .../drafts/{did}/withdraw`：
+  - 草稿未收录：向公报簿登记撤回墓碑 `POST /gazette/withdrawals`。公报簿锁内
+    仲裁：若该草稿已收录，返回 `409 draft_already_included`（带原刊号与刊号
+    记录），议事会据此把草稿确认为 `published` 并向办事员返回
+    `200 {result:"already_published", issue_no, withdrawable:false}`——**收到撤回
+    申请时明确告知已收录并查回原刊号**；
+  - 撤回确认（`withdrawn`）后，任何后来或迟到的 `send`（含新 `op_id` 重送）都
+    得到 `409 draft_withdrawn`，公报簿对直接的收录请求同样拒绝；撤回本身幂等；
+  - 撤回应答丢失时同样进入 `pending_verification`（`pending_operation="withdraw"`），
+    由续办查明。
+- **交错唯一性**：议事会所有请求在全局锁内串行提交（跨服务 HTTP 调用也在该锁内
+  发起，本地模拟下边界清晰）；真正的跨进程交错由公报簿的全局锁 + `draft_id`
+  唯一结果仲裁——收录先提交则撤回只能得到 `draft_already_included`，撤回先提交
+  则收录得到 `draft_withdrawn`。`test_publication.py` 用 12 组并发
+  inclusion/withdrawal 对与议事会侧双线程交错验证了这一点。
+- **案卷查询**：`GET /cases/{cid}` 的 `publication_drafts` 字段给出本案全部草稿的
+  `draft_id / status / status_zh / issue_no / expected_previous_issue_no /
+  motion_ids / pending_operation` 摘要；`GET .../drafts/{did}` 给出含尝试日志、
+  事件、刊号快照的完整办理记录。
+
+### 公报簿 HTTP 接口（读者与对账用）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/health` | 健康检查与提交序号 |
+| POST | `/gazette/inclusions` | 收录 `{draft_id,case_id,body,motion_sources[],expected_previous_issue_no?,content_fingerprint?}`；幂等（按 `draft_id`）；成功 201/重放 200 |
+| POST | `/gazette/withdrawals` | 撤回登记 `{draft_id,case_id?,reason?}`；已收录返回 `409 draft_already_included`（含 `issue_no`/`issue`）；重复确认返回 200 |
+| GET | `/gazette/drafts/{draft_id}` | 权威草稿状态 `{state:"included"\|"withdrawn"\|"unknown", issue?}`——续办的查明依据 |
+| GET | `/gazette/drafts` | 全部草稿结果摘要 |
+| GET | `/gazette/cases/{cid}` | 案件总览：`current_issue_no`、`current` 完整现行刊、`issues` 历史摘要链 |
+| GET | `/gazette/cases/{cid}/current` | 现行决定完整记录（无刊时 404 `no_current_issue`） |
+| GET | `/gazette/cases/{cid}/issues` | 本案全部刊号摘要（按案内序号） |
+| GET | `/gazette/cases/{cid}/issues/{issue_no}` | 按原刊号查阅任意旧刊完整内容（正文/动议来源/前刊号/状态） |
+| GET | `/gazette/issues/{issue_no}` | 跨案按刊号查阅 |
+| POST | `/admin/faults` | 故障注入 `{fault:"drop_response",target:"inclusion"\|"withdrawal"\|"any",times:n}` |
+| GET/POST | `/admin/faults`、`/admin/faults/clear` | 查看/清空故障；`GET /admin/state` 为持久化审计视图 |
+
+故障 `drop_response` 在**写请求已提交并原子落盘之后**关闭 TCP 连接且不发 HTTP
+响应（客户端看到 `Remote end closed connection without response`），精确模拟
+「公报簿已收录、回执丢失」。故障仅存内存，公报簿重启即清除；该接口只绑定
+loopback，仅供本地演练与测试。
+
+### 可复跑 curl 流程（回执丢失 → 重启议事会 → 凭草稿号查回同一刊号）
+
+先在两个终端分别启动公报簿（8090）与议事会（8080，`--gazette-url` 指向 8090），
+然后准备一份已封票通过的动议（可直接跑 `python3 demo_motions.py` 后参考其状态，
+或用 `demo_publication.py` 一键完成）。下面是最小手工序列（案件 `case-pub`，
+动议 `M-1` 已按既有动议流程投票并封票通过）：
+
+```bash
+B=localhost:8080; G=localhost:8090
+# 1) 备稿 D-LOST：首次刊发，expected_previous_issue_no 留空
+curl -s -X POST $B/cases/case-pub/publications/drafts -d '{
+  "op_id":"draft-D-LOST","draft_id":"D-LOST","motion_ids":["M-1"],
+  "body":"正式决定正文：……","expected_previous_issue_no":null}'
+
+# 2) 武装一次性「收录后丢应答」故障
+curl -s -X POST $G/admin/faults -d '{"fault":"drop_response","target":"inclusion","times":1}'
+
+# 3) 送刊：议事会与公报簿之间应答丢失；议事会返回 202 待核实
+curl -s -i -X POST $B/cases/case-pub/publications/drafts/D-LOST/send \
+  -d '{"op_id":"send-D-LOST-1"}' | head -20
+curl -s $B/cases/case-pub/publications/drafts/D-LOST | python3 -m json.tool
+#   -> draft.status = "pending_verification"，attempts 记录 RemoteDisconnected
+
+# 4) 直接查公报簿：其实已收录，刊号 GZ-case-pub-001 已分配
+curl -s $G/gazette/drafts/D-LOST | python3 -m json.tool
+curl -s $G/gazette/cases/case-pub/current | python3 -m json.tool
+
+# 5) 重启议事会进程（Ctrl-C 后用同一 --state council_state.json 与同一
+#    --gazette-url 重新启动）；公报簿保持运行（也可同样重启，记录不丢）
+
+# 6) 重启后的办事员仅凭原草稿号续办（新 op_id）：查明并查回同一刊号
+curl -s -X POST $B/cases/case-pub/publications/drafts/D-LOST/continue \
+  -d '{"op_id":"continue-D-LOST-after-restart"}' | python3 -m json.tool
+#   -> {"result":"published","verified":true,"issue_no":"GZ-case-pub-001", ...}
+
+# 7) 案卷查询可见草稿状态；读者在公报簿查现行与历史；旧刊按原号可查
+curl -s $B/cases/case-pub | python3 -m json.tool          # publication_drafts
+curl -s $G/gazette/cases/case-pub                         # 现行 + 历史链
+curl -s $G/gazette/cases/case-pub/issues/GZ-case-pub-001  # 原刊完整记录
+```
+
+竞争与撤回规则的手工验证：
+
+```bash
+# 更正稿绑定现行 001 -> 收录 002；旧刊 001 变 superseded 但仍可查
+curl -s -X POST $B/cases/case-pub/publications/drafts -d '{
+  "op_id":"d-FIX","draft_id":"D-FIX","motion_ids":["M-1"],
+  "body":"更正正文……","expected_previous_issue_no":"GZ-case-pub-001"}'
+curl -s -X POST $B/cases/case-pub/publications/drafts/D-FIX/send -d '{"op_id":"s-FIX"}'
+
+# 两个基于同一前刊 002 的草稿：D-A 得 003，D-B 收 409 previous_issue_mismatch
+# 撤回 D-WD 确认后，其 send 与公报簿直接 inclusion 均为 409 draft_withdrawn
+# 对已收录的 D-LOST 调 withdraw -> 200 already_published + issue_no GZ-case-pub-001
+```
+
+一键可复跑的完整旁白示例（自动拉起/清理两个真实子进程、自动构造封票通过动议、
+自动完成上面全部断言）：`python3 demo_publication.py`；自动化覆盖见
+`python3 -m unittest test_publication -v`。
+
 ## 文件
 
 - `core.py` — 领域逻辑：证据可行性、最小闭集保证判定、停收/凭据/纸件、听证场次/席位/
   改签邀请的可兑现性校验（容量求和上界 + 代表时间组合枚举）、动议名册冻结、委托链/
-  环检测、票证授权与失效生命周期、计票与封票快照、结算与持久化。
-- `server.py` — HTTP 层（路由、幂等、全局锁、JSON）。
+  环检测、票证授权与失效生命周期、计票与封票快照、结算与持久化；`Service` 持有
+  刊发工作流 `PublicationManager`，案卷详情附草稿办理状态。
+- `server.py` — 议事会 HTTP 层（路由、幂等、全局锁、JSON、`--gazette-url`/
+  `--port-file`、刊发草稿的备稿/送刊/续办/撤回路由）。
+- `publication.py` — 议事会侧刊发工作流：`GazetteClient`（HTTP + 歧义传输错误
+  分类）、草稿内容绑定与动议封票/通过校验、草稿状态机（prepared/待核实/已收录/
+  已撤回/前刊不符）、送刊与续办的查明-重放仲裁、撤回交错处理与持久化记录。
+- `gazette_core.py` — 公报簿独立领域逻辑与持久化：每案现行决定与刊号链、
+  `GZ-{case}-{seq:03d}` 编号、前刊相符校验、同一前刊唯一收录、草稿号幂等、
+  撤回墓碑与收录/撤回线性仲裁、旧刊留存查阅。
+- `gazette_server.py` — 公报簿独立 HTTP 进程（`--port 8090 --state
+  gazette_state.json`）：收录/撤回/草稿查明/现行与历史查询、loopback 故障注入
+  （收录提交落盘后丢应答）、`--port-file`。
 - `test_core.py` — 算法单测（含对暴力枚举的交叉验证）。
 - `test_api.py` — 端到端测试（含重启持久化与幂等）。
 - `test_reschedule.py` — 联动改签端到端测试（初始席位规则、保证校验、共识/改选/拒绝/
@@ -424,6 +635,11 @@ S1 后参投 3 达到法定 3 席且赞成 3 > 反对 0，`passed=true`；第 8 
 - `test_motions.py` — 动议表决端到端测试（名册/quorum 校验、委托链与环拒绝、
   边变更/撤回/链尾转出的票失效、同分钟顺序、整批授权原子性、替换与单席改票、
   场次结束闸门、封票快照与复核、多动议独立、别名、重启与重放）。
+- `test_publication.py` — 决定刊发/公报簿端到端测试（备稿绑定与动议闸门、前刊
+  匹配与兄弟草稿唯一胜出、更正新刊与旧刊查阅、撤回阻断/已收录告知、丢应答+议事会
+  重启续办查回同一刊号、公报簿独立重启、失联重放、并发送撤仲裁、子进程示例回归）。
 - `demo.py` — 公示收件主线的可复跑旁白示例。
 - `demo_hearings.py` — 听证联动改签主线的可复跑旁白示例。
 - `demo_motions.py` — 动议表决/委托链/撤回失效/封票复核/重启的可复跑旁白示例。
+- `demo_publication.py` — 决定刊发与公报簿主线的可复跑旁白示例（真实双进程、
+  丢回执、分别重启、凭草稿号续办查回同一刊号、更正/竞争/撤回全规则）。

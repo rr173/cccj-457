@@ -687,11 +687,17 @@ def _decode_state(raw):
 # ---------------------------------------------------------------------------
 
 class Service:
-    def __init__(self, path=None):
+    def __init__(self, path=None, gazette_url=None):
         self.path = path
+        self.gazette_url = gazette_url
         self.state = {"now": 0, "cases": {}, "ops": {}}
         if path:
             self._load()
+        # Decision publication workflow against the independent gazette
+        # process.  Imported lazily so the publication module's dependency on
+        # this module's DomainError never creates an import cycle.
+        from publication import PublicationManager
+        self.pub = PublicationManager(self, gazette_url=gazette_url)
 
     # -- persistence ------------------------------------------------------
 
@@ -823,6 +829,11 @@ class Service:
         out = self._case_summary(c)
         out["notice_text"] = c["notice_text"]
         out["districts"] = {did: dict(d) for did, d in c["districts"].items()}
+        # 案卷查询同时显示每份刊发草稿的办理状态（备稿/待核实/已收录/已撤回/前刊不符）。
+        from publication import PublicationManager
+        out["publication_drafts"] = [
+            PublicationManager.summary(d)
+            for d in c.get("publication_drafts", {}).values()]
         return 200, out
 
     def open_case(self, payload):
