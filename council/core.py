@@ -520,6 +520,123 @@ def concrete_swap_conflicts(state, case_id, invitation, plan):
 
 
 # ---------------------------------------------------------------------------
+# motion votes with per-motion delegation chains
+# ---------------------------------------------------------------------------
+#
+# A motion is opened against one hearing session and freezes that session's
+# confirmed seats as its roster.  Every roster seat holds exactly one voting
+# right, whose principal is the representative registered on the seat at
+# opening.  For one motion each representative may designate at most one other
+# representative *in the same frozen roster* as their successor ("后手"); the
+# right of a seat (including rights delegated to its principal) flows along
+# the chain and the chain tail is the representative who actually casts the
+# ballots for the seat.  A delegation edge is an incarnation identified by a
+# unique edge id: when the edge is changed or withdrawn, every still-valid
+# ballot whose recorded authorisation route used that incarnation is killed
+# immediately -- even if the same person remains the tail under the new
+# route.  When a former tail forwards the rights it held by adding its own
+# outgoing edge, the ballots it cast are killed too.  Invalidated and
+# replaced ballots are kept for audit; a restored route never revives an old
+# ballot, a fresh submission is required.
+
+MOTION_OPEN = "open"
+MOTION_SEALED = "sealed"
+
+VOTE_YES = "yes"
+VOTE_NO = "no"
+VOTE_ABSTAIN = "abstain"
+VOTE_CHOICES = (VOTE_YES, VOTE_NO, VOTE_ABSTAIN)
+VOTE_CHOICE_ZH = {VOTE_YES: "赞成", VOTE_NO: "反对", VOTE_ABSTAIN: "弃权"}
+
+_VOTE_ALIASES = {
+    "yes": VOTE_YES, "y": VOTE_YES, "true": VOTE_YES, "1": VOTE_YES,
+    "approve": VOTE_YES, "approved": VOTE_YES, "approval": VOTE_YES,
+    "for": VOTE_YES, "in_favor": VOTE_YES, "favour": VOTE_YES, "favor": VOTE_YES,
+    "赞成": VOTE_YES, "赞同": VOTE_YES, "同意": VOTE_YES, "支持": VOTE_YES, "赞": VOTE_YES,
+    "no": VOTE_NO, "n": VOTE_NO, "false": VOTE_NO, "0": VOTE_NO,
+    "against": VOTE_NO, "oppose": VOTE_NO, "opposed": VOTE_NO, "opposition": VOTE_NO,
+    "反对": VOTE_NO, "不同意": VOTE_NO, "不赞成": VOTE_NO, "否": VOTE_NO,
+    "abstain": VOTE_ABSTAIN, "abstained": VOTE_ABSTAIN, "abstention": VOTE_ABSTAIN,
+    "skip": VOTE_ABSTAIN, "skipped": VOTE_ABSTAIN,
+    "弃权": VOTE_ABSTAIN, "弃": VOTE_ABSTAIN,
+}
+
+BALLOT_VALID = "valid"
+BALLOT_INVALID = "invalid"
+BALLOT_REPLACED = "replaced"
+
+
+def normalize_vote_choice(value):
+    """Accept canonical codes and common Chinese/English labels."""
+    if not isinstance(value, str):
+        raise DomainError(400, "bad_vote_choice",
+                          "vote choice must be one of %s" % (VOTE_CHOICES,),
+                          {"valid_choices": list(VOTE_CHOICES)})
+    key = value.strip().lower()
+    choice = _VOTE_ALIASES.get(key) or _VOTE_ALIASES.get(value.strip())
+    if choice is None:
+        raise DomainError(400, "bad_vote_choice",
+                          "vote choice %r must be yes/no/abstain (赞成/反对/弃权)" % value,
+                          {"valid_choices": list(VOTE_CHOICES)})
+    return choice
+
+
+def motion_chain(motion, rep):
+    """Current delegation chain starting at ``rep``.
+
+    Returns ``(route, edge_ids, tail)``: ``route[i]`` is the source of the
+    edge whose incarnation id is ``edge_ids[i]`` (``route[i] -> route[i+1]``),
+    and ``tail`` is the terminal representative who holds the right now.
+    Cycle-forming writes are rejected, so the walk terminates; the seen-set
+    keeps this helper total even against unexpected persisted state.
+    """
+    route = [str(rep)]
+    edge_ids = []
+    seen = {str(rep)}
+    cur = str(rep)
+    while True:
+        edge = motion.get("delegations", {}).get(cur)
+        if edge is None:
+            return route, edge_ids, cur
+        nxt = str(edge["to_representative_id"])
+        edge_ids.append(str(edge["edge_id"]))
+        route.append(nxt)
+        if nxt in seen:
+            return route, edge_ids, nxt
+        seen.add(nxt)
+        cur = nxt
+
+
+def delegation_cycle_path(motion, from_rep, to_rep):
+    """Cycle path if committing ``from_rep -> to_rep`` would create one.
+
+    The check is evaluated on the *tentative* graph: the old outgoing edge of
+    ``from_rep`` is replaced by the new one, so a cycle exists exactly when
+    the forward chain starting at ``to_rep`` reaches ``from_rep`` (a
+    self-delegation is the length-one case).  Returns the path as a list of
+    representative ids (starting and ending with ``from_rep``) or ``None``.
+    """
+    fr, tr = str(from_rep), str(to_rep)
+    path = [fr, tr]
+    if fr == tr:
+        return path
+    cur = tr
+    seen = {fr, tr}
+    while True:
+        edge = motion.get("delegations", {}).get(cur)
+        if edge is None:
+            return None
+        nxt = str(edge["to_representative_id"])
+        path.append(nxt)
+        if nxt == fr:
+            return path
+        if nxt in seen:                      # pre-existing loop guard (invariant)
+            return path
+        seen.add(nxt)
+        cur = nxt
+
+
+# ---------------------------------------------------------------------------
 # validation helpers
 # ---------------------------------------------------------------------------
 
@@ -761,6 +878,8 @@ class Service:
             "seat_seq": 0,
             "invitations": {},
             "inv_seq": 0,
+            "motions": {},
+            "motion_seq": 0,
         }
         self.state["cases"][cid] = case
         return 201, {"case_id": cid, "start_minute": start, "boards": boards,
@@ -1512,3 +1631,630 @@ class Service:
                 {c["representative_id"]
                  for c in guarantee["representative_conflicts"]}),
         }
+
+    # -- motion votes and delegation chains --------------------------------
+
+    def _motion(self, cid, mid):
+        case = self._case(cid)
+        motion = case.get("motions", {}).get(str(mid))
+        if motion is None:
+            raise DomainError(404, "no_such_motion",
+                              "motion %r does not exist in case %r" % (mid, cid))
+        return case, motion
+
+    def _motion_session(self, case, motion):
+        sess = case.get("sessions", {}).get(motion["session_id"])
+        if sess is None:
+            raise DomainError(404, "no_such_session",
+                              "hearing session %r does not exist" % motion["session_id"])
+        return sess
+
+    def _require_motion_writable(self, case, motion):
+        """Gate delegation changes and votes: sealed or session ended."""
+        if motion["status"] == MOTION_SEALED:
+            raise DomainError(409, "motion_sealed",
+                              "motion %r is sealed; its roster, ballots and result "
+                              "are frozen" % motion["motion_id"],
+                              {"motion_id": motion["motion_id"],
+                               "sealed_at_minute": motion.get("sealed_at_minute")})
+        sess = self._motion_session(case, motion)
+        now = self.state["now"]
+        if now >= sess["end_minute"]:
+            raise DomainError(409, "session_ended",
+                              "session %r ended at minute %d (current %d): delegation "
+                              "changes and votes are no longer accepted; sealing is "
+                              "still available"
+                              % (sess["session_id"], sess["end_minute"], now),
+                              {"session_id": sess["session_id"],
+                               "end_minute": sess["end_minute"],
+                               "current_minute": now})
+        return sess
+
+    # -- opening -----------------------------------------------------------
+
+    def open_motion(self, cid, payload):
+        self._settle_due_invitations()
+        case = self._case(cid)
+        now = self.state["now"]
+        sid = _req_id(payload, "session_id")
+        sess = case["sessions"].get(sid)
+        if sess is None:
+            raise DomainError(404, "no_such_session",
+                              "hearing session %r does not exist" % sid)
+        if now < sess["start_minute"]:
+            raise DomainError(409, "session_not_started",
+                              "session %r runs [%d, %d); the motion can only be opened "
+                              "while the session is in progress (current minute %d)"
+                              % (sid, sess["start_minute"], sess["end_minute"], now),
+                              {"session_id": sid,
+                               "start_minute": sess["start_minute"],
+                               "end_minute": sess["end_minute"],
+                               "current_minute": now})
+        if now >= sess["end_minute"]:
+            raise DomainError(409, "session_ended",
+                              "session %r ended at minute %d; a new motion cannot be "
+                              "opened (current minute %d)"
+                              % (sid, sess["end_minute"], now),
+                              {"session_id": sid,
+                               "end_minute": sess["end_minute"],
+                               "current_minute": now})
+
+        mid_raw = payload.get("motion_id")
+        generated = mid_raw is None or str(mid_raw) == ""
+        if generated:
+            mid = "MOTION-%d" % (case.get("motion_seq", 0) + 1)
+        else:
+            mid = str(mid_raw)
+        motions = case.setdefault("motions", {})
+        if mid in motions:
+            raise DomainError(409, "motion_exists",
+                              "motion %r already exists in case %r" % (mid, cid))
+
+        text = payload.get("text", payload.get("body", payload.get("motion_text")))
+        if not isinstance(text, str) or not text.strip():
+            raise DomainError(400, "bad_motion_text",
+                              "motion 'text' (正文) must be a non-empty string")
+        quorum = _req_int(payload, "quorum")
+
+        # Freeze the confirmed seats of this session exactly at opening.
+        roster = [{"seat_id": str(seat["seat_id"]),
+                   "representative_id": str(seat["representative_id"])}
+                  for seat in case["seats"].values()
+                  if str(seat["session_id"]) == sid]
+        roster.sort(key=lambda r: r["seat_id"])
+        if not roster:
+            raise DomainError(409, "empty_roster",
+                              "session %r has no confirmed seats; the motion roster "
+                              "cannot be frozen" % sid,
+                              {"session_id": sid})
+        if quorum < 1 or quorum > len(roster):
+            raise DomainError(400, "bad_quorum",
+                              "quorum (法定参投席数) must be an integer in [1, %d]"
+                              % len(roster),
+                              {"quorum": quorum, "roster_size": len(roster)})
+
+        title = payload.get("title")
+        motion = {
+            "motion_id": mid,
+            "case_id": cid,
+            "session_id": sid,
+            "title": str(title) if title is not None else None,
+            "text": text,
+            "quorum": quorum,
+            "opened_at_minute": now,
+            "opened_seq": 1,
+            "seq": 1,                                  # total in-motion event order
+            "roster": roster,
+            "roster_size": len(roster),
+            "delegations": {},                         # rep -> current edge record
+            "delegation_log": [],                      # every establish/change/withdraw
+            "ballots": {},                             # ballot_id -> record (all states)
+            "ballot_seq": 0,
+            "batches": [],                             # submitted vote batches
+            "seat_latest": {},                         # seat_id -> newest ballot_id
+            "status": MOTION_OPEN,
+            "sealed_at_minute": None,
+            "sealed_seq": None,
+            "seal_op_id": None,
+            "seal": None,
+        }
+        motions[mid] = motion
+        if generated:
+            case["motion_seq"] = case.get("motion_seq", 0) + 1
+        return 201, {"motion": self._motion_view(motion),
+                     "generated_motion_id": generated}
+
+    # -- queries -----------------------------------------------------------
+
+    def list_motions(self, cid, session_id=None):
+        case = self._case(cid)
+        motions = list(case.get("motions", {}).values())
+        if session_id is not None:
+            motions = [m for m in motions if m["session_id"] == str(session_id)]
+        motions.sort(key=lambda m: (m["opened_seq"], m["motion_id"]))
+        return 200, {"case_id": cid,
+                     "motions": [self._motion_summary(m) for m in motions]}
+
+    def motion_detail(self, cid, mid):
+        _case, motion = self._motion(cid, mid)
+        return 200, self._motion_view(motion)
+
+    def motion_seal_detail(self, cid, mid):
+        _case, motion = self._motion(cid, mid)
+        if motion["seal"] is None:
+            raise DomainError(404, "seal_not_found",
+                              "motion %r has not been sealed yet" % mid)
+        return 200, motion["seal"]
+
+    def motion_result(self, cid, mid):
+        _case, motion = self._motion(cid, mid)
+        result = motion["seal"]["result"] if motion["seal"] is not None \
+            else self._motion_tally(motion)
+        return 200, {"motion_id": mid,
+                     "status": motion["status"],
+                     "sealed": motion["status"] == MOTION_SEALED,
+                     "sealed_at_minute": motion.get("sealed_at_minute"),
+                     "result": result}
+
+    @staticmethod
+    def _motion_tally(motion):
+        """Count at most one effective ballot per roster seat."""
+        counts = {VOTE_YES: 0, VOTE_NO: 0, VOTE_ABSTAIN: 0}
+        seats = []
+        participating = 0
+        for rs in motion["roster"]:
+            seat_id = rs["seat_id"]
+            rep = rs["representative_id"]
+            bid = motion["seat_latest"].get(seat_id)
+            ballot = motion["ballots"].get(bid) if bid is not None else None
+            if ballot is not None and ballot.get("state") == BALLOT_VALID:
+                choice = ballot["choice"]
+                counts[choice] += 1
+                participating += 1
+                seats.append({
+                    "seat_id": seat_id,
+                    "representative_id": rep,
+                    "counted": True,
+                    "choice": choice,
+                    "choice_zh": VOTE_CHOICE_ZH[choice],
+                    "ballot_id": ballot["ballot_id"],
+                    "voter_representative_id": ballot["voter_representative_id"],
+                })
+            else:
+                reason = "no_ballot" if ballot is None else ballot.get("state")
+                seats.append({
+                    "seat_id": seat_id,
+                    "representative_id": rep,
+                    "counted": False,
+                    "choice": None,
+                    "choice_zh": None,
+                    "ballot_id": bid,
+                    "voter_representative_id":
+                        (ballot or {}).get("voter_representative_id"),
+                    "excluded_reason": reason,
+                    "invalid_reason": (ballot or {}).get("invalid_reason"),
+                })
+        quorum = motion["quorum"]
+        roster_size = motion["roster_size"]
+        quorum_reached = participating >= quorum
+        passed = quorum_reached and counts[VOTE_YES] > counts[VOTE_NO]
+        return {
+            "roster_size": roster_size,
+            "quorum": quorum,
+            "participating": participating,
+            "yes": counts[VOTE_YES],
+            "no": counts[VOTE_NO],
+            "abstain": counts[VOTE_ABSTAIN],
+            "not_participating": roster_size - participating,
+            "quorum_gap": max(0, quorum - participating),
+            "quorum_reached": quorum_reached,
+            "yes_greater_than_no": counts[VOTE_YES] > counts[VOTE_NO],
+            "passed": passed,
+            "rule": "每席至多计一票；弃权计入参投；参投席数达到法定参投席数且赞成多于反对时通过",
+            "seats": seats,
+        }
+
+    @staticmethod
+    def _ballot_view(ballot):
+        view = dict(ballot)
+        view["choice_zh"] = VOTE_CHOICE_ZH.get(ballot.get("choice"))
+        return view
+
+    def _motion_view(self, motion):
+        case = self.state["cases"].get(motion["case_id"], {})
+        sess = case.get("sessions", {}).get(motion["session_id"])
+        now = self.state["now"]
+        delegations = [dict(edge) for edge in
+                       sorted(motion["delegations"].values(),
+                              key=lambda e: e["from_representative_id"])]
+        seat_authority = []
+        for rs in motion["roster"]:
+            route, edge_ids, tail = motion_chain(motion, rs["representative_id"])
+            bid = motion["seat_latest"].get(rs["seat_id"])
+            ballot = motion["ballots"].get(bid) if bid is not None else None
+            seat_authority.append({
+                "seat_id": rs["seat_id"],
+                "principal_representative_id": rs["representative_id"],
+                "delegation_route": route,
+                "authorization_edges": edge_ids,
+                "current_tail_representative_id": tail,
+                "latest_ballot_id": bid,
+                "latest_ballot": self._ballot_view(ballot) if ballot else None,
+            })
+        ballots = [self._ballot_view(motion["ballots"][bid])
+                   for bid in sorted(motion["ballots"],
+                                     key=lambda b: (motion["ballots"][b]["cast_seq"], b))]
+        tally = self._motion_tally(motion)
+        return {
+            "motion_id": motion["motion_id"],
+            "case_id": motion["case_id"],
+            "session_id": motion["session_id"],
+            "title": motion.get("title"),
+            "text": motion["text"],
+            "quorum": motion["quorum"],
+            "roster_size": motion["roster_size"],
+            "status": motion["status"],
+            "opened_at_minute": motion["opened_at_minute"],
+            "opened_seq": motion["opened_seq"],
+            "sealed_at_minute": motion.get("sealed_at_minute"),
+            "sealed_seq": motion.get("sealed_seq"),
+            "current_minute": now,
+            "session_start_minute": sess["start_minute"] if sess else None,
+            "session_end_minute": sess["end_minute"] if sess else None,
+            "voting_open": (motion["status"] == MOTION_OPEN and sess is not None
+                            and now < sess["end_minute"]),
+            "roster": [dict(r) for r in motion["roster"]],
+            "seat_latest": dict(motion["seat_latest"]),
+            "delegations": delegations,
+            "delegation_log": [dict(e) for e in motion["delegation_log"]],
+            "seat_authority": seat_authority,
+            "ballots": ballots,
+            "batches": [dict(b) for b in motion["batches"]],
+            "tally": tally,
+            "seal": motion["seal"],
+        }
+
+    @staticmethod
+    def _motion_summary(motion):
+        t = Service._motion_tally(motion)
+        return {
+            "motion_id": motion["motion_id"],
+            "case_id": motion["case_id"],
+            "session_id": motion["session_id"],
+            "title": motion.get("title"),
+            "text": motion["text"],
+            "quorum": motion["quorum"],
+            "roster_size": motion["roster_size"],
+            "status": motion["status"],
+            "opened_at_minute": motion["opened_at_minute"],
+            "sealed_at_minute": motion.get("sealed_at_minute"),
+            "tally": {k: t[k] for k in ("participating", "yes", "no", "abstain",
+                                       "not_participating", "quorum_gap",
+                                       "quorum_reached", "yes_greater_than_no",
+                                       "passed")},
+        }
+
+    # -- delegations --------------------------------------------------------
+
+    def _roster_reps(self, motion):
+        return {r["representative_id"] for r in motion["roster"]}
+
+    def update_delegation(self, cid, mid, payload, op_id):
+        """Establish or change one representative's successor (upsert).
+
+        A null/empty ``to_representative_id`` or ``action:"withdraw"`` performs
+        a withdrawal instead.
+        """
+        case, motion = self._motion(cid, mid)
+        self._require_motion_writable(case, motion)
+        rep = _req_id(payload, "representative_id")
+        roster_reps = self._roster_reps(motion)
+        if rep not in roster_reps:
+            raise DomainError(400, "representative_not_in_roster",
+                              "representative %r is not a principal on the frozen "
+                              "roster of motion %r" % (rep, mid),
+                              {"representative_id": rep,
+                               "roster_representatives": sorted(roster_reps)})
+        action = str(payload.get("action", "set")).strip().lower()
+        target_raw = payload.get("to_representative_id")
+        if action == "withdraw" or target_raw is None or \
+                (isinstance(target_raw, str) and target_raw.strip() == ""):
+            return self._commit_withdraw(motion, rep, self.state["now"], op_id)
+
+        target = str(target_raw)
+        if target not in roster_reps:
+            raise DomainError(400, "delegate_not_in_roster",
+                              "successor %r must be another representative in the "
+                              "same frozen roster" % target,
+                              {"to_representative_id": target,
+                               "roster_representatives": sorted(roster_reps)})
+        if target == rep:
+            raise DomainError(400, "self_delegation",
+                              "a representative must designate a *different* roster "
+                              "representative; %r cannot be their own successor" % rep)
+        cycle = delegation_cycle_path(motion, rep, target)
+        if cycle is not None:
+            raise DomainError(409, "delegation_cycle",
+                              "the delegation change would form a cycle (%s); the "
+                              "whole request is rejected and nothing is written"
+                              % " -> ".join(cycle),
+                              {"from_representative_id": rep,
+                               "to_representative_id": target,
+                               "cycle_path": cycle})
+
+        old = motion["delegations"].get(rep)
+        if old is not None and old["to_representative_id"] == target:
+            return 200, {"motion_id": mid, "action": "unchanged", "changed": False,
+                         "delegation": dict(old),
+                         "invalidated_ballot_ids": [],
+                         "tally": self._motion_tally(motion)}
+
+        now = self.state["now"]
+        motion["seq"] += 1
+        seq = motion["seq"]
+        edge_id = "E-%d" % seq
+        entry = {
+            "seq": seq, "at_minute": now, "op_id": op_id,
+            "action": "establish" if old is None else "change",
+            "from_representative_id": rep,
+            "old_to_representative_id":
+                old["to_representative_id"] if old is not None else None,
+            "old_edge_id": old["edge_id"] if old is not None else None,
+            "to_representative_id": target,
+            "edge_id": edge_id,
+        }
+        edge = {"from_representative_id": rep, "to_representative_id": target,
+                "edge_id": edge_id, "set_seq": seq, "at_minute": now, "op_id": op_id}
+        motion["delegations"][rep] = edge
+        motion["delegation_log"].append(entry)
+        invalidated = self._invalidate_ballots(motion, entry)
+        return 200, {"motion_id": mid, "action": entry["action"], "changed": True,
+                     "delegation": dict(edge), "change": entry,
+                     "invalidated_ballot_ids": invalidated,
+                     "tally": self._motion_tally(motion)}
+
+    def withdraw_delegation(self, cid, mid, payload, op_id):
+        case, motion = self._motion(cid, mid)
+        self._require_motion_writable(case, motion)
+        rep = _req_id(payload, "representative_id")
+        roster_reps = self._roster_reps(motion)
+        if rep not in roster_reps:
+            raise DomainError(400, "representative_not_in_roster",
+                              "representative %r is not a principal on the frozen "
+                              "roster of motion %r" % (rep, mid),
+                              {"representative_id": rep,
+                               "roster_representatives": sorted(roster_reps)})
+        return self._commit_withdraw(motion, rep, self.state["now"], op_id)
+
+    def _commit_withdraw(self, motion, rep, now, op_id):
+        mid = motion["motion_id"]
+        old = motion["delegations"].get(rep)
+        if old is None:
+            raise DomainError(409, "delegation_not_found",
+                              "representative %r has no active delegation for "
+                              "motion %r" % (rep, mid),
+                              {"motion_id": mid, "representative_id": rep})
+        motion["seq"] += 1
+        seq = motion["seq"]
+        entry = {
+            "seq": seq, "at_minute": now, "op_id": op_id, "action": "withdraw",
+            "from_representative_id": rep,
+            "old_to_representative_id": old["to_representative_id"],
+            "old_edge_id": old["edge_id"],
+            "to_representative_id": None, "edge_id": None,
+        }
+        del motion["delegations"][rep]
+        motion["delegation_log"].append(entry)
+        invalidated = self._invalidate_ballots(motion, entry)
+        return 200, {"motion_id": mid, "action": "withdraw", "changed": True,
+                     "withdrawn_delegation": dict(old), "change": entry,
+                     "invalidated_ballot_ids": invalidated,
+                     "tally": self._motion_tally(motion)}
+
+    def _invalidate_ballots(self, motion, change):
+        """Kill valid ballots whose cast authorisation no longer holds.
+
+        The exact recorded route/edge-incarnation sequence is compared with the
+        chain graph *after* the delegation write.  Ballots already
+        ``invalid``/``replaced`` are never resurrected; the lifecycle is
+        monotonic and every transition is kept for audit.
+        """
+        broken = []
+        for bid, ballot in motion["ballots"].items():
+            if ballot.get("state") != BALLOT_VALID:
+                continue
+            _route, edges_now, tail_now = motion_chain(
+                motion, ballot["principal_representative_id"])
+            if edges_now == ballot["auth_edges"] \
+                    and tail_now == ballot["voter_representative_id"]:
+                continue
+            code, text = self._broken_reason(ballot, change)
+            ballot["state"] = BALLOT_INVALID
+            ballot["invalid_reason"] = code
+            ballot["invalid_reason_text"] = text
+            ballot["invalidated_by"] = {
+                "seq": change["seq"], "action": change["action"],
+                "from_representative_id": change["from_representative_id"],
+                "edge_id": change.get("old_edge_id") or change.get("edge_id"),
+                "at_minute": change["at_minute"], "op_id": change["op_id"],
+            }
+            broken.append(bid)
+        if broken:
+            change["invalidated_ballot_ids"] = broken
+        return broken
+
+    @staticmethod
+    def _broken_reason(ballot, change):
+        old_edge = change.get("old_edge_id")
+        if old_edge and old_edge in ballot.get("auth_edges", []):
+            if change["action"] == "withdraw":
+                return ("delegation_withdrawn",
+                        "ballot relied on delegation edge %s, which was withdrawn"
+                        % old_edge)
+            return ("delegation_changed",
+                    "ballot relied on the old delegation edge %s, which was replaced"
+                    % old_edge)
+        if ballot.get("voter_representative_id") == change["from_representative_id"]:
+            return ("tail_forwarded",
+                    "chain tail %s forwarded the voting rights it held to another "
+                    "representative" % change["from_representative_id"])
+        return ("authorization_route_changed",
+                "the delegation route this ballot relied on no longer holds")
+
+    # -- voting -------------------------------------------------------------
+
+    def cast_votes(self, cid, mid, payload, op_id):
+        case, motion = self._motion(cid, mid)
+        self._require_motion_writable(case, motion)
+        now = self.state["now"]
+        voter = _req_id(payload, "voter_representative_id")
+        raw_entries = _req(payload, "votes")
+        if not isinstance(raw_entries, list) or not raw_entries:
+            raise DomainError(400, "bad_votes",
+                              "votes must be a non-empty list of "
+                              "{seat_id, choice} entries")
+
+        roster_by_seat = {r["seat_id"]: r for r in motion["roster"]}
+        parsed = []
+        seen_seats = set()
+        for i, entry in enumerate(raw_entries):
+            if not isinstance(entry, dict):
+                raise DomainError(400, "bad_vote_entry",
+                                  "votes[%d] must be an object" % i)
+            seat_id = str(_req(entry, "seat_id"))
+            if seat_id in seen_seats:
+                raise DomainError(400, "duplicate_vote_seat",
+                                  "seat %r is listed more than once in one batch" % seat_id)
+            seen_seats.add(seat_id)
+            if seat_id not in roster_by_seat:
+                raise DomainError(404, "no_such_motion_seat",
+                                  "seat %r is not in the frozen roster of motion %r"
+                                  % (seat_id, mid),
+                                  {"seat_id": seat_id,
+                                   "roster_seat_ids": sorted(roster_by_seat)})
+            choice = normalize_vote_choice(entry.get("choice"))
+            parsed.append((seat_id, choice))
+
+        # Whole-batch authorisation against the committed graph at this exact
+        # submission order (the global lock serialises submissions).
+        planned = []
+        unauthorized = []
+        for seat_id, choice in parsed:
+            owner = roster_by_seat[seat_id]["representative_id"]
+            route, edges, tail = motion_chain(motion, owner)
+            if tail != voter:
+                unauthorized.append({
+                    "seat_id": seat_id,
+                    "principal_representative_id": owner,
+                    "current_tail_representative_id": tail,
+                    "delegation_route": route,
+                })
+            planned.append({"seat_id": seat_id, "choice": choice, "owner": owner,
+                            "route": route, "edges": edges, "tail": tail})
+        if unauthorized:
+            raise DomainError(409, "vote_not_authorized",
+                              "voter %r is not the current chain tail for every "
+                              "listed original seat; the whole batch was rejected "
+                              "and no vote was written" % voter,
+                              {"voter_representative_id": voter,
+                               "unauthorized": unauthorized})
+
+        # Commit: one event sequence number for the batch, one ballot per seat.
+        motion["seq"] += 1
+        seq = motion["seq"]
+        batch_id = "VB-%d" % seq
+        created = []
+        replaced_ids = []
+        batch_entries = []
+        for item in planned:
+            seat_id = item["seat_id"]
+            old_bid = motion["seat_latest"].get(seat_id)
+            motion["ballot_seq"] += 1
+            new_bid = "VOT-%04d" % motion["ballot_seq"]
+            if old_bid is not None:
+                old = motion["ballots"].get(old_bid)
+                if old is not None and old.get("state") == BALLOT_VALID:
+                    old["state"] = BALLOT_REPLACED
+                    old["replaced_by_ballot_id"] = new_bid
+                    old["replaced_at_seq"] = seq
+                    replaced_ids.append(old_bid)
+            ballot = {
+                "ballot_id": new_bid,
+                "motion_id": mid,
+                "batch_id": batch_id,
+                "seat_id": seat_id,
+                "principal_representative_id": item["owner"],
+                "choice": item["choice"],
+                "voter_representative_id": voter,
+                "auth_route": item["route"],
+                "auth_edges": item["edges"],
+                "cast_at_minute": now,
+                "cast_seq": seq,
+                "op_id": op_id,
+                "state": BALLOT_VALID,
+                "invalid_reason": None,
+                "invalid_reason_text": None,
+                "invalidated_by": None,
+                "replaced_by_ballot_id": None,
+                "replaced_at_seq": None,
+            }
+            motion["ballots"][new_bid] = ballot
+            motion["seat_latest"][seat_id] = new_bid
+            created.append(self._ballot_view(ballot))
+            batch_entries.append({"seat_id": seat_id,
+                                  "choice": item["choice"],
+                                  "choice_zh": VOTE_CHOICE_ZH[item["choice"]],
+                                  "ballot_id": new_bid})
+        batch = {"batch_id": batch_id, "seq": seq, "at_minute": now, "op_id": op_id,
+                 "voter_representative_id": voter, "entries": batch_entries}
+        motion["batches"].append(batch)
+        return 201, {"motion_id": mid, "batch_id": batch_id, "seq": seq,
+                     "voter_representative_id": voter,
+                     "ballots": created,
+                     "replaced_ballot_ids": replaced_ids,
+                     "batch": batch,
+                     "tally": self._motion_tally(motion)}
+
+    # -- sealing ------------------------------------------------------------
+
+    def seal_motion(self, cid, mid, payload, op_id):
+        case, motion = self._motion(cid, mid)
+        now = self.state["now"]
+        if motion["status"] == MOTION_SEALED:
+            return 200, {"motion_id": mid, "already_sealed": True,
+                         "sealed_at_minute": motion.get("sealed_at_minute"),
+                         "seal": motion["seal"],
+                         "result": motion["seal"]["result"]}
+        sess = self._motion_session(case, motion)
+        tally = self._motion_tally(motion)
+        motion["seq"] += 1
+        seq = motion["seq"]
+        seal = {
+            "seal_id": "SEAL-%s" % mid,
+            "motion_id": mid,
+            "case_id": cid,
+            "session_id": motion["session_id"],
+            "session_start_minute": sess["start_minute"],
+            "session_end_minute": sess["end_minute"],
+            "title": motion.get("title"),
+            "text": motion["text"],
+            "quorum": motion["quorum"],
+            "opened_at_minute": motion["opened_at_minute"],
+            "sealed_at_minute": now,
+            "sealed_seq": seq,
+            "seal_op_id": op_id,
+            "roster": copy.deepcopy(motion["roster"]),
+            "delegations": copy.deepcopy(list(motion["delegations"].values())),
+            "delegation_log": copy.deepcopy(motion["delegation_log"]),
+            "batches": copy.deepcopy(motion["batches"]),
+            "ballots": copy.deepcopy(list(motion["ballots"].values())),
+            "seat_latest": dict(motion["seat_latest"]),
+            "result": copy.deepcopy(tally),
+        }
+        motion["status"] = MOTION_SEALED
+        motion["sealed_at_minute"] = now
+        motion["sealed_seq"] = seq
+        motion["seal_op_id"] = op_id
+        motion["seal"] = seal
+        return 200, {"motion_id": mid, "already_sealed": False,
+                     "seal": seal, "result": tally}

@@ -18,19 +18,18 @@ python3 server.py --host 127.0.0.1 --port 8080 --state council_state.json
 
 ```bash
 cd council
-python3 -m unittest test_core test_api test_reschedule   # 单元 + 端到端 + 改签联动
+python3 -m unittest test_core test_api test_reschedule test_motions   # 单元 + 端到端 + 改签联动 + 动议表决
 python3 demo.py                          # 完整旁白式示例（开案→补报→停收→录入→更正→重启）
 python3 demo_hearings.py                 # 听证场次→初始席位→整组互换邀请→答复/改选→拒绝/重启
+python3 demo_motions.py                  # 动议表决→委托链→撤回失效→环拒绝→改票→封票复核→重启
 ```
 
-`demo.py` 覆盖：开案、矛盾补报整次拒绝、过早停收被拒（给出可行动作分钟与未达标
-分钟）、插在已知动作之前的补登、两片区停收、纸件受理/拒收、同号幂等、更正使凭据
-失效并记录原因、被拒纸件再录、重启后续办与重放。
-
-`demo_hearings.py` 覆盖：登记听证场次（编号/起止/容量）、停收后发出初始席位、
-容量与代表撞期整次拒绝（首尾相接放行、代表编号跨案通用）、两场坐满时一份邀请
-两套去向的整组互换、代表按编号答复与截止前改选、全体一致立即换发、一人拒绝整份
-作废并保留原席、重启后待定邀请仍可答复兑现，以及幂等重放头。
+`demo_motions.py` 覆盖：场次进行中开设动议并冻结该场确认席位名册（法定参投席数
+1..名册席数）、多级委托链（R1→R2→R3 链尾代投多席）、中文/英文票决选项、成环
+变更整次拒绝、撤回一条旧委托使经过该边的票立即失效而其余票保留、当场 `quorum_gap`
+差席提示、同分钟按提交顺序判定、重启后持久化与幂等重放、只改一席的替换语义、
+第二个动议各自独立的名册/委托/票、场次结束后停受理但仍可封票、封票保存名册/
+计入与排除记录/结果并可经 `/seal`、`/result` 取回同一结论。
 
 ## 模型与规则
 
@@ -107,6 +106,86 @@ python3 demo_hearings.py                 # 听证场次→初始席位→整组�
   `status`/`chosen_plan_id`/`settlement` 或作废原因）、
   `GET /representatives/{rid}/occupancy`（跨案当前席位与待定承诺）。
 
+### 动议表决、委托链与封票
+
+- **开设动议**：主持人在某听证场次**进行期间**（业务时钟满足
+  `session.start_minute <= now < session.end_minute`）调用
+  `POST /cases/{cid}/motions`，填写 `motion_id`（可省略，自动生成
+  `MOTION-n`）、`session_id`、`text`（动议正文；也接受 `body`/`motion_text`）、
+  `quorum`（法定参投席数，整数且 `1 <= quorum <= 名册席数`），可选 `title`。
+  开启瞬间以该场**当前确认席位**冻结 `roster`（`seat_id` + 该席登记的
+  `representative_id` 为本人）；每席一份表决权。空名册或越界 quorum 拒绝。
+  场次未开始 `409 session_not_started`、已结束 `409 session_ended`、动议号
+  重复 `409 motion_exists`。后续其他动议各自持有独立的名册、委托图与票。
+  另有嵌套路径 `POST/GET /cases/{cid}/sessions/{sid}/motions`（路径中的
+  场次号优先）。
+- **委托链**：`POST .../motions/{mid}/delegations` 以
+  `{representative_id, to_representative_id}` 设立或改换委托；代表必须是
+  本名册内的本人代表，后手必须是**同名册内的其他代表**（自托 `400
+  self_delegation`、外人 `400 representative_not_in_roster` /
+  `delegate_not_in_roster`）。每位代表同一时间至多一条出边；委托沿链传递
+  （代表交给后手的包括本席与经自己转交的权利），**链尾代表实际投票**。
+  提交前在暂定图上做环检测：任何会形成环的变更（含自环、长环）整次拒绝
+  `409 delegation_cycle`，响应含 `cycle_path`，不写任何状态；被拒 `op_id`
+  不消耗，修正后可复用。`to_representative_id` 为 `null`/空或带
+  `"action":"withdraw"`，或调用 `POST .../delegations/withdraw`
+  `{representative_id}` 撤回；撤回不存在的委托返回 `409
+  delegation_not_found`。对同一后手重复设立为 `unchanged` 空操作，不产生
+  新边版本。
+- **边版本与票效**：每条当前委托边有唯一 `edge_id`（即一次委托事件的序号），
+  每次设立/改换产生新边化身，全部变更进入 `delegation_log`（含动作、旧边、
+  新旧后手、分钟、`op_id`、序号 `seq`）。每张票（按**原席编号**逐席记录）
+  在投出时保存授权路线 `auth_route` 与所经边 `auth_edges`。票仅在该依据仍
+  成立时有效：
+  - 改换或撤回一条委托时，所有仍 `valid` 且路线经过**该旧边化身**的票立即
+    置 `invalid`（`invalid_reason` = `delegation_changed` /
+    `delegation_withdrawn`，并记录 `invalidated_by` 事件），**即使新路线下
+    实际投票人仍是同一位**（例如 R1→R2→R3 改为 R1→R3，R3 仍是链尾，旧票
+    仍失效）；
+  - 链尾把手里权利继续转出（自身新增/改换出边）时，它此前用这些权利投出的
+    票（含本席票）一律失效，原因 `tail_forwarded`；
+  - 与被改边无关的票继续有效（如中段断链时链尾本人席位的票）。
+  - 失效是单调的：原路线后来重新设立（新边化身）也**不会复活**旧票，必须
+    另投；`invalid`/`replaced` 票全部保留供核对。委托响应直接返回
+    `invalidated_ballot_ids` 与最新计票。
+  - 同一分钟内多个操作按全局锁内的提交顺序（动议内单调 `seq`）判定授权与
+    票效：先投后撤则票被撤事件失效；撤后再以旧链尾身份提交则整批
+    `409 vote_not_authorized`。
+- **投票**：`POST .../motions/{mid}/votes`（别名 `.../ballots`）提交
+  `{voter_representative_id, votes:[{seat_id, choice}, ...]}`，
+  `choice` 接受 `yes/no/abstain` 及中文 `赞成/反对/弃权`（亦接受 approve、
+  against 等常见别名）。**整批校验**：每个原席都必须在该次提交时由投票人
+  作为当前链尾有权代投（或投票人即该席本人且无出边，即链尾为自己）；任一
+  席无权则 `409 vote_not_authorized` 并在 `unauthorized` 中逐席给出当前
+  链尾与路线，整批不落库。未知原席 `404 no_such_motion_seat`、坏选项
+  `400 bad_vote_choice`、批内重复席 `400 duplicate_vote_seat`、空批
+  `400 bad_votes`。成功后为批内每个原席写入一张新票，并把这些原席此前的
+  **有效**最新票置 `replaced`（记录 `replaced_by_ballot_id`）；改票可以只
+  含其中一席，未列出的席不动。失败请求不消耗 `op_id`。
+- **计票规则**：每席至多计一票（以 `seat_latest` 指向的最新票且状态
+  `valid` 为准）；弃权计入参投。`tally` 给出 `roster_size`、`quorum`、
+  `participating`、`yes/no/abstain`、`not_participating`、
+  `quorum_gap = max(0, quorum-participating)`（当场看出还差多少席达到法定
+  参投席数）、`quorum_reached`、`yes_greater_than_no` 与 `passed`
+  （= 参投 ≥ quorum **且** 赞成 > 反对），并逐席列出计入/排除原因。
+  `GET .../motions/{mid}` 返回名册、当前委托图与日志、各原席当前路线/链尾
+  及其最新票、全部票记录（含状态与失效依据）、批次与 `tally`。
+- **时间闸门**：业务时钟到达场次结束分钟（`now >= session.end_minute`，
+  半开区间）后，该场所有动议停止受理委托变动与投票（`409 session_ended`），
+  但**仍可封票**；封票后一切写操作返回 `409 motion_sealed`。
+- **封票与复核**：主持人 `POST .../motions/{mid}/seal`（别名 `.../close`）
+  封票（开启后任何时刻均可；重复封票以新 `op_id` 调用返回
+  `already_sealed:true` 与同一份封票）。封票在同一提交内固化 `seal` 快照：
+  冻结名册、当时委托图与完整委托日志、全部批次与**全部票记录**、
+  `seat_latest` 以及据以计入/排除的逐席结果 `result`（含最终通过结论与
+  规则说明）、封票分钟与序号、`op_id`。之后 `GET .../motions/{mid}/seal`
+  取回整份依据，`GET .../motions/{mid}/result` 取回结论；详情中的 `tally`
+  与封票 `result` 一致。状态随每次写请求原子落盘，重启后可继续查询、重放
+  成功请求（`X-Idempotent-Replay: true`）或办理未封动议。
+- **幂等与并发**：动议写请求同样必须带 `op_id`，同 `op_id` 同路径同内容
+  重送返回原响应与重放头，同 `op_id` 不同内容 `409 op_id_conflict`；所有
+  请求在全局锁内串行提交，交错的委托、投票与封票只读取/提交一致状态。
+
 ### 停收判定的核心算法
 
 对分钟 `m`，每组动作只有"已在 `m` 前发生 / 未发生"两种状态，已发生集合是优先图
@@ -154,6 +233,14 @@ python3 demo_hearings.py                 # 听证场次→初始席位→整组�
 | GET | `/cases/{cid}/invitations` / `.../invitations/{iid}` | 邀请列表 / 详情（去向、答复、结局、换发清单） |
 | POST | `/cases/{cid}/invitations/{iid}/answers` | 按代表登记/改选 `{representative_id,choice}`（`choice` 为计划号或 `"reject"`） |
 | GET | `/representatives/{rid}/occupancy` | 某代表跨案当前席位与待定承诺 |
+| POST | `/cases/{cid}/motions` | 开设动议表决 `{motion_id?,session_id,text,quorum,title?}`（开启时冻结该场名册） |
+| GET | `/cases/{cid}/motions` / `.../motions/{mid}` | 动议列表（含计票摘要）/ 详情（名册、委托链与日志、全部票、逐席权威与计票、封票快照） |
+| POST | `/cases/{cid}/motions/{mid}/delegations` | 设立/改换委托 `{representative_id,to_representative_id}`（`to` 为 null 即撤回；别名 `/proxies`） |
+| POST | `/cases/{cid}/motions/{mid}/delegations/withdraw` | 撤回委托 `{representative_id}`（别名 `/proxies/withdraw`） |
+| POST | `/cases/{cid}/motions/{mid}/votes` | 整批投票 `{voter_representative_id,votes:[{seat_id,choice}]}`（别名 `/ballots`；choice 支持 yes/no/abstain 与 赞成/反对/弃权） |
+| POST | `/cases/{cid}/motions/{mid}/seal` | 封票并保存名册/票记录/结果（别名 `/close`；重复封票返回同一快照） |
+| GET | `/cases/{cid}/motions/{mid}/seal` / `.../result` | 取回封票依据快照 / 最终结论与计票 |
+| POST/GET | `/cases/{cid}/sessions/{sid}/motions` | 按场次开设 / 列出该场动议（路径场次号优先） |
 
 ### 示例（curl）
 
@@ -240,14 +327,103 @@ curl -s localhost:8080/representatives/R1/occupancy
 `POST /clock {"minute":15}` 到达截止、或补正证据使 `D` 的停收凭据失效
 （`POST /cases/case-h/corrections` 撤销动作组 2）。
 
+### 动议表决、委托链与封票（curl）
+
+下面是**可从空状态直接复制运行**的完整序列（先按既有流程备齐案件、停收凭据、
+场次 `H` [20,40) 与四席 S1..S4/R1..R4）：
+
+```bash
+# 0) 启动服务（另一个终端）：python3 server.py --host 127.0.0.1 --port 8080 --state state.json
+B=localhost:8080
+curl -s -X POST $B/cases -d '{
+  "op_id":"open-h","case_id":"case-h","start_minute":0,"boards":["A","B"],
+  "districts":[{"district_id":"D","boards":["A","B"],"min_boards":2,"required_minutes":2}]}'
+curl -s -X POST $B/clock -d '{"minute":5}' >/dev/null
+curl -s -X POST $B/cases/case-h/reports -d \
+  '{"op_id":"r1","group_id":1,"lo":1,"hi":2,"changes":{"A":"displaying"}}' >/dev/null
+curl -s -X POST $B/cases/case-h/reports -d \
+  '{"op_id":"r2","group_id":2,"lo":1,"hi":2,"changes":{"B":"displaying"}}' >/dev/null
+curl -s -X POST $B/cases/case-h/stops -d '{"op_id":"stop-d","district_id":"D"}' >/dev/null
+curl -s -X POST $B/cases/case-h/sessions -d \
+  '{"op_id":"ses-h","session_id":"H","start_minute":20,"end_minute":40,"capacity":4}' >/dev/null
+for i in 1 2 3 4; do
+  curl -s -X POST $B/cases/case-h/papers -d \
+    "{\"op_id\":\"p$i\",\"paper_id\":\"P$i\",\"district_id\":\"D\",\"minute\":4}" >/dev/null
+  curl -s -X POST $B/cases/case-h/seats -d \
+    "{\"op_id\":\"seat$i\",\"seat_id\":\"S$i\",\"paper_id\":\"P$i\",\"representative_id\":\"R$i\",\"session_id\":\"H\"}" >/dev/null
+done
+
+# 1) 推进到场次进行中，主持人开设动议：编号、正文、法定参投席数（1..名册席数=4）；开启即冻结名册
+curl -s -X POST $B/clock -d '{"minute":20}' >/dev/null
+curl -s -X POST $B/cases/case-h/motions -d '{
+  "op_id":"m1","motion_id":"M-1","session_id":"H",
+  "text":"是否通过道路拓宽施工期间的限行方案","quorum":3}'
+
+# 2) 委托链 R1->R2->R3（链尾 R3 实际投票）；R4 不委托
+curl -s -X POST $B/cases/case-h/motions/M-1/delegations -d \
+  '{"op_id":"d1","representative_id":"R1","to_representative_id":"R2"}'
+curl -s -X POST $B/cases/case-h/motions/M-1/delegations -d \
+  '{"op_id":"d2","representative_id":"R2","to_representative_id":"R3"}'
+
+# 3) 成环变更整次拒绝（R3->R1 形成 R1->R2->R3->R1），响应含 cycle_path，不写状态
+curl -s -X POST $B/cases/case-h/motions/M-1/delegations -d \
+  '{"op_id":"dc","representative_id":"R3","to_representative_id":"R1"}'
+
+# 4) 链尾 R3 一批代投三席（中文选项同样接受）；R4 投本席
+curl -s -X POST $B/cases/case-h/motions/M-1/votes -d '{
+  "op_id":"v1","voter_representative_id":"R3",
+  "votes":[{"seat_id":"S1","choice":"赞成"},
+           {"seat_id":"S2","choice":"反对"},
+           {"seat_id":"S3","choice":"yes"}]}'
+curl -s -X POST $B/cases/case-h/motions/M-1/votes -d '{
+  "op_id":"v2","voter_representative_id":"R4",
+  "votes":[{"seat_id":"S4","choice":"yes"}]}'
+
+# 5) 撤回旧委托 R2->R3：经过该边的 S1/S2 票立即失效（返回 invalidated_ballot_ids），
+#    S3（R3 本席）与 S4 继续有效；tally.quorum_gap 当场显示还差几席
+curl -s -X POST $B/cases/case-h/motions/M-1/delegations/withdraw \
+  -d '{"op_id":"wd1","representative_id":"R2"}'
+
+# 6) 新链尾 R2 只改投 S1 一席（改票可只改其中一席；此前有效票被替换）
+curl -s -X POST $B/cases/case-h/motions/M-1/votes -d '{
+  "op_id":"v3","voter_representative_id":"R2",
+  "votes":[{"seat_id":"S1","choice":"yes"}]}'
+
+# 7) 查询：各原席当前路线/链尾、每张票 valid/invalid/replaced 及原因、当下计票
+curl -s $B/cases/case-h/motions/M-1 | python3 -m json.tool
+
+# 8) 时钟到场次结束 40 后：委托/投票 409 session_ended，仍可封票
+curl -s -X POST $B/clock -d '{"minute":40}' >/dev/null
+curl -s -X POST $B/cases/case-h/motions/M-1/seal -d '{"op_id":"seal1"}'
+
+# 9) 封票后取回同一结论与依据；重送同一 op_id 返回原结果（X-Idempotent-Replay: true）
+curl -s $B/cases/case-h/motions/M-1/result | python3 -m json.tool
+curl -s $B/cases/case-h/motions/M-1/seal | python3 -m json.tool
+curl -s -D - -o /dev/null -X POST $B/cases/case-h/motions/M-1/seal \
+  -d '{"op_id":"seal1"}' | grep -i idempotent
+```
+
+预期关键结论：第 5 步撤回后 `invalidated_ballot_ids` 为 S1/S2 对应的两张票，
+计票只剩 S3 赞成、S4 赞成（参投 2，`quorum_gap=1`，不通过）；第 6 步 R2 重投
+S1 后参投 3 达到法定 3 席且赞成 3 > 反对 0，`passed=true`；第 8 步封票结果保存
+同一结论，S2 的失效反对票作为排除记录保留在封票快照中。
+
+可复跑的完整旁白示例（含重启续办与重放、第二个动议的独立名册）：
+`python3 demo_motions.py`（每次使用全新临时状态文件）。
+
 ## 文件
 
 - `core.py` — 领域逻辑：证据可行性、最小闭集保证判定、停收/凭据/纸件、听证场次/席位/
-  改签邀请的可兑现性校验（容量求和上界 + 代表时间组合枚举）、结算与持久化。
+  改签邀请的可兑现性校验（容量求和上界 + 代表时间组合枚举）、动议名册冻结、委托链/
+  环检测、票证授权与失效生命周期、计票与封票快照、结算与持久化。
 - `server.py` — HTTP 层（路由、幂等、全局锁、JSON）。
 - `test_core.py` — 算法单测（含对暴力枚举的交叉验证）。
 - `test_api.py` — 端到端测试（含重启持久化与幂等）。
 - `test_reschedule.py` — 联动改签端到端测试（初始席位规则、保证校验、共识/改选/拒绝/
   截止/片区恢复作废、重启续办、重放）。
+- `test_motions.py` — 动议表决端到端测试（名册/quorum 校验、委托链与环拒绝、
+  边变更/撤回/链尾转出的票失效、同分钟顺序、整批授权原子性、替换与单席改票、
+  场次结束闸门、封票快照与复核、多动议独立、别名、重启与重放）。
 - `demo.py` — 公示收件主线的可复跑旁白示例。
 - `demo_hearings.py` — 听证联动改签主线的可复跑旁白示例。
+- `demo_motions.py` — 动议表决/委托链/撤回失效/封票复核/重启的可复跑旁白示例。

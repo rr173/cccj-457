@@ -42,6 +42,17 @@ INDEX = {
         "GET  /cases/{case_id}/invitations/{invitation_id}",
         "POST /cases/{case_id}/invitations/{invitation_id}/answers",
         "GET  /representatives/{representative_id}/occupancy",
+        "POST /cases/{case_id}/motions",
+        "GET  /cases/{case_id}/motions",
+        "GET  /cases/{case_id}/motions/{motion_id}",
+        "POST /cases/{case_id}/motions/{motion_id}/delegations",
+        "POST /cases/{case_id}/motions/{motion_id}/delegations/withdraw",
+        "POST /cases/{case_id}/motions/{motion_id}/votes",
+        "POST /cases/{case_id}/motions/{motion_id}/seal",
+        "GET  /cases/{case_id}/motions/{motion_id}/seal",
+        "GET  /cases/{case_id}/motions/{motion_id}/result",
+        "POST /cases/{case_id}/sessions/{session_id}/motions",
+        "GET  /cases/{case_id}/sessions/{session_id}/motions",
         "POST /clock",
         "GET  /clock",
     ],
@@ -120,6 +131,36 @@ class App:
              self.post_answer),
             ("POST", re.compile(r"^/cases/([^/]+)/reschedules/([^/]+)/replies$"),
              self.post_answer),
+            # -- motion votes with delegation chains ------------------------
+            ("POST", re.compile(r"^/cases/([^/]+)/motions$"), self.post_motion),
+            ("GET", re.compile(r"^/cases/([^/]+)/motions$"),
+             lambda body, cid: (*self.svc.list_motions(cid), {})),
+            ("GET", re.compile(r"^/cases/([^/]+)/motions/([^/]+)$"),
+             lambda body, cid, mid: (*self.svc.motion_detail(cid, mid), {})),
+            ("POST", re.compile(r"^/cases/([^/]+)/motions/([^/]+)/delegations/withdraw$"),
+             self.post_motion_delegation_withdraw),
+            ("POST", re.compile(r"^/cases/([^/]+)/motions/([^/]+)/delegations$"),
+             self.post_motion_delegation),
+            ("POST", re.compile(r"^/cases/([^/]+)/motions/([^/]+)/proxies/withdraw$"),
+             self.post_motion_delegation_withdraw),
+            ("POST", re.compile(r"^/cases/([^/]+)/motions/([^/]+)/proxies$"),
+             self.post_motion_delegation),
+            ("POST", re.compile(r"^/cases/([^/]+)/motions/([^/]+)/votes$"),
+             self.post_motion_votes),
+            ("POST", re.compile(r"^/cases/([^/]+)/motions/([^/]+)/ballots$"),
+             self.post_motion_votes),
+            ("POST", re.compile(r"^/cases/([^/]+)/motions/([^/]+)/seal$"),
+             self.post_motion_seal),
+            ("POST", re.compile(r"^/cases/([^/]+)/motions/([^/]+)/close$"),
+             self.post_motion_seal),
+            ("GET", re.compile(r"^/cases/([^/]+)/motions/([^/]+)/seal$"),
+             lambda body, cid, mid: (*self.svc.motion_seal_detail(cid, mid), {})),
+            ("GET", re.compile(r"^/cases/([^/]+)/motions/([^/]+)/result$"),
+             lambda body, cid, mid: (*self.svc.motion_result(cid, mid), {})),
+            ("POST", re.compile(r"^/cases/([^/]+)/sessions/([^/]+)/motions$"),
+             self.post_session_motion),
+            ("GET", re.compile(r"^/cases/([^/]+)/sessions/([^/]+)/motions$"),
+             lambda body, cid, sid: (*self.svc.list_motions(cid, session_id=sid), {})),
             ("GET", re.compile(r"^/representatives/([^/]+)/occupancy$"),
              lambda body, rid: (*self.svc.representative_occupancy(rid), {})),
         ]
@@ -198,6 +239,38 @@ class App:
         return self._mutation(
             "/cases/%s/invitations/%s/answers" % (cid, iid), body,
             lambda p, op: self.svc.answer_invitation(cid, iid, p, op))
+
+    # -- motion votes ------------------------------------------------------
+
+    def post_motion(self, body, cid):
+        return self._mutation("/cases/%s/motions" % cid, body,
+                              lambda p, op: self.svc.open_motion(cid, p))
+
+    def post_session_motion(self, body, cid, sid):
+        body = dict(body)
+        body["session_id"] = sid          # path is authoritative
+        return self._mutation("/cases/%s/sessions/%s/motions" % (cid, sid), body,
+                              lambda p, op: self.svc.open_motion(cid, p))
+
+    def post_motion_delegation(self, body, cid, mid):
+        return self._mutation(
+            "/cases/%s/motions/%s/delegations" % (cid, mid), body,
+            lambda p, op: self.svc.update_delegation(cid, mid, p, op))
+
+    def post_motion_delegation_withdraw(self, body, cid, mid):
+        return self._mutation(
+            "/cases/%s/motions/%s/delegations/withdraw" % (cid, mid), body,
+            lambda p, op: self.svc.withdraw_delegation(cid, mid, p, op))
+
+    def post_motion_votes(self, body, cid, mid):
+        return self._mutation(
+            "/cases/%s/motions/%s/votes" % (cid, mid), body,
+            lambda p, op: self.svc.cast_votes(cid, mid, p, op))
+
+    def post_motion_seal(self, body, cid, mid):
+        return self._mutation(
+            "/cases/%s/motions/%s/seal" % (cid, mid), body,
+            lambda p, op: self.svc.seal_motion(cid, mid, p, op))
 
     def post_clock(self, body):
         if body.get("op_id") is not None:
