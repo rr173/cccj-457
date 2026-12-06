@@ -1,0 +1,205 @@
+"""HTTP layer for the council backend (stdlib only).
+
+Run:  python3 server.py --host 127.0.0.1 --port 8080 --state council_state.json
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote, urlparse
+
+from core import DomainError, Service
+
+INDEX = {
+    "service": "council notice / collection backend",
+    "endpoints": [
+        "POST /cases",
+        "GET  /cases",
+        "GET  /cases/{case_id}",
+        "POST /cases/{case_id}/reports",
+        "POST /cases/{case_id}/corrections",
+        "GET  /cases/{case_id}/evidence",
+        "POST /cases/{case_id}/stops",
+        "GET  /cases/{case_id}/stops",
+        "GET  /cases/{case_id}/stops/{cred_id}",
+        "POST /cases/{case_id}/papers",
+        "GET  /cases/{case_id}/papers",
+        "GET  /cases/{case_id}/papers/{paper_id}",
+        "GET  /cases/{case_id}/districts",
+        "GET  /cases/{case_id}/districts/{district_id}/status",
+        "POST /clock",
+        "GET  /clock",
+    ],
+}
+
+
+class App:
+    def __init__(self, service):
+        self.svc = service
+        self.lock = threading.Lock()
+        self.routes = [
+            ("GET", re.compile(r"^/$"), lambda body: (200, INDEX, {})),
+            ("GET", re.compile(r"^/health$"), lambda body: (200, {"ok": True}, {})),
+            ("POST", re.compile(r"^/clock$"), self.post_clock),
+            ("GET", re.compile(r"^/clock$"), lambda body: (*self.svc.clock(), {})),
+            ("POST", re.compile(r"^/cases$"), self.post_case),
+            ("GET", re.compile(r"^/cases$"), lambda body: (*self.svc.list_cases(), {})),
+            ("GET", re.compile(r"^/cases/([^/]+)$"),
+             lambda body, cid: (*self.svc.case_detail(cid), {})),
+            ("POST", re.compile(r"^/cases/([^/]+)/reports$"), self.post_report),
+            ("POST", re.compile(r"^/cases/([^/]+)/corrections$"), self.post_correction),
+            ("GET", re.compile(r"^/cases/([^/]+)/evidence$"),
+             lambda body, cid: (*self.svc.evidence(cid), {})),
+            ("POST", re.compile(r"^/cases/([^/]+)/stops$"), self.post_stop),
+            ("GET", re.compile(r"^/cases/([^/]+)/stops$"),
+             lambda body, cid: (*self.svc.list_stops(cid), {})),
+            ("GET", re.compile(r"^/cases/([^/]+)/stops/(\d+)$"),
+             lambda body, cid, cred: (*self.svc.stop_detail(cid, int(cred)), {})),
+            ("POST", re.compile(r"^/cases/([^/]+)/papers$"), self.post_paper),
+            ("GET", re.compile(r"^/cases/([^/]+)/papers$"),
+             lambda body, cid: (*self.svc.list_papers(cid), {})),
+            ("GET", re.compile(r"^/cases/([^/]+)/papers/([^/]+)$"),
+             lambda body, cid, pid: (*self.svc.paper_detail(cid, pid), {})),
+            ("GET", re.compile(r"^/cases/([^/]+)/districts$"),
+             lambda body, cid: (*self.svc.list_districts(cid), {})),
+            ("GET", re.compile(r"^/cases/([^/]+)/districts/([^/]+)/status$"),
+             lambda body, cid, did: (*self.svc.district_status(cid, did), {})),
+        ]
+
+    def dispatch(self, method, path, body):
+        for m, rx, fn in self.routes:
+            if m != method:
+                continue
+            match = rx.match(path)
+            if match:
+                return fn(body, *match.groups())
+        return 404, {"error": "not_found", "message": "no route for %s %s" % (method, path)}, {}
+
+    # -- mutation wrapper: uniform idempotency on op_id --------------------
+
+    def _mutation(self, path, body, fn):
+        op_id = body.get("op_id")
+        if op_id is None:
+            raise DomainError(400, "op_id_required",
+                              "mutating requests must carry an op_id")
+        op_id = str(op_id)
+        payload = {k: v for k, v in body.items() if k != "op_id"}
+        fingerprint = json.dumps({"path": path, "payload": payload},
+                                 sort_keys=True, ensure_ascii=False)
+        status, out, replay = self.svc.run_idempotent(
+            op_id, fingerprint, lambda: fn(payload, op_id))
+        headers = {"X-Idempotent-Replay": "true"} if replay else {}
+        return status, out, headers
+
+    def post_case(self, body):
+        return self._mutation("/cases", body, lambda p, op: self.svc.open_case(p))
+
+    def post_report(self, body, cid):
+        return self._mutation("/cases/%s/reports" % cid, body,
+                              lambda p, op: self.svc.report(cid, p))
+
+    def post_correction(self, body, cid):
+        return self._mutation("/cases/%s/corrections" % cid, body,
+                              lambda p, op: self.svc.correct(cid, p))
+
+    def post_stop(self, body, cid):
+        return self._mutation("/cases/%s/stops" % cid, body,
+                              lambda p, op: self.svc.apply_stop(cid, p))
+
+    def post_paper(self, body, cid):
+        return self._mutation("/cases/%s/papers" % cid, body,
+                              lambda p, op: self.svc.enter_paper(cid, p, op))
+
+    def post_clock(self, body):
+        if body.get("op_id") is not None:
+            return self._mutation("/clock", body, lambda p, op: self.svc.advance_clock(p))
+        status, out = self.svc.advance_clock(body)
+        return status, out, {}
+
+
+class Handler(BaseHTTPRequestHandler):
+    app = None  # bound by make_server
+
+    def _handle(self, method):
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        raw = self.rfile.read(length) if length else b""
+        body = {}
+        if raw:
+            try:
+                body = json.loads(raw.decode("utf-8"))
+            except ValueError:
+                self._send(400, {"error": "bad_json", "message": "request body must be JSON"})
+                return
+            if not isinstance(body, dict):
+                self._send(400, {"error": "bad_json", "message": "JSON object expected"})
+                return
+        path = unquote(urlparse(self.path).path)
+        with self.app.lock:                      # one committed state at a time
+            try:
+                status, obj, headers = self.app.dispatch(method, path, body)
+            except DomainError as e:
+                status, obj, headers = e.status, e.body(), {}
+            except Exception as e:               # pragma: no cover
+                status, obj, headers = 500, {"error": "internal", "message": str(e)}, {}
+            if method == "POST":
+                self.app.svc.save()
+        self._send(status, obj, headers)
+
+    def do_GET(self):
+        self._handle("GET")
+
+    def do_POST(self):
+        self._handle("POST")
+
+    def _send(self, status, obj, headers=None):
+        data = json.dumps(obj, ensure_ascii=False, indent=1).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args):
+        pass
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def make_server(host, port, state_path):
+    svc = Service(state_path)
+    app = App(svc)
+    handler = type("BoundHandler", (Handler,), {"app": app})
+    return Server((host, port), handler), app
+
+
+def main():
+    import argparse
+
+    parser = argparse.ArgumentParser(description="council notice / collection backend")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--state", default="council_state.json",
+                        help="JSON state file (created on first write)")
+    args = parser.parse_args()
+    httpd, app = make_server(args.host, args.port, args.state)
+    print("council backend listening on http://%s:%d  (state=%s, now=%d)"
+          % (args.host, args.port, args.state, app.svc.state["now"]))
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
