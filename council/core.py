@@ -20,6 +20,7 @@ reloaded after a restart.
 from __future__ import annotations
 
 import copy
+import itertools
 import json
 import os
 
@@ -266,6 +267,259 @@ def check_window(evidence, district, wlo, whi):
 
 
 # ---------------------------------------------------------------------------
+# hearings, confirmed seats and linked reschedule invitations
+# ---------------------------------------------------------------------------
+#
+# A hearing session has an integer [start_minute, end_minute) interval and a
+# seat capacity.  A seat is the confirmed binding of one accepted paper to one
+# representative (representative ids are universal across cases) and one
+# session.  A reschedule invitation groups several seats and offers one or
+# more whole-group *plans*; every plan assigns every listed seat to a target
+# session of the same case (a seat may be assigned back to its original
+# session).
+#
+# While an invitation is pending its seats still occupy their original
+# sessions, but every one of its outcomes ("keep original" or choosing any
+# single plan) is a promise that must be honoured together with all other
+# pending invitations.  At issuance the service therefore proves the universal
+# guarantee: for *every* independent combination of outcomes of all pending
+# invitations, no session is over capacity and no representative has two
+# overlapping sessions.  Capacity is a per-session count, so its worst case is
+# the sum of the per-invitation maxima; representative time conflicts are
+# pairwise interval clashes and are checked by enumerating the (tiny) outcome
+# combinations.
+
+REJECT_CHOICE = "reject"
+PENDING = "pending"
+FULFILLED = "fulfilled"
+VOIDED = "voided"
+
+
+def intervals_overlap(a_start, a_end, b_start, b_end):
+    """Half-open minute intervals: touching at an endpoint is back-to-back OK."""
+    return a_start < b_end and b_start < a_end
+
+
+def _session_index(state):
+    """(case_id, session_id) -> session record, across every case."""
+    idx = {}
+    for cid, case in state["cases"].items():
+        for sid, sess in case.get("sessions", {}).items():
+            idx[(cid, str(sid))] = sess
+    return idx
+
+
+def _seat_index(state, extra_seats=()):
+    """(case_id, seat_id) -> seat record, across every case."""
+    idx = {}
+    for cid, case in state["cases"].items():
+        for seat in case.get("seats", {}).values():
+            idx[(cid, seat["seat_id"])] = seat
+    for seat in extra_seats:
+        idx[(seat["case_id"], seat["seat_id"])] = seat
+    return idx
+
+
+def _pending_list(state, extra_invitations=()):
+    """All pending invitations as ``(case_id, invitation)`` pairs."""
+    out = []
+    for cid, case in state["cases"].items():
+        for inv in case.get("invitations", {}).values():
+            if inv.get("status") == PENDING:
+                out.append((cid, inv))
+    for inv in extra_invitations:
+        if inv.get("status") == PENDING:
+            out.append((inv["case_id"], inv))
+    return out
+
+
+def _inv_outcomes(cid, inv, seat_index):
+    """Outcomes of one invitation: ``(outcome_id, {(cid, seat_id): sid})``.
+
+    The implicit first outcome is "keep every original seat"; the rest are the
+    offered whole-group plans.
+    """
+    keep = {}
+    for seat_id in inv["seat_ids"]:
+        seat = seat_index[(cid, seat_id)]
+        keep[(cid, seat_id)] = str(seat["session_id"])
+    outcomes = [("keep", keep)]
+    for plan in inv["plans"]:
+        assign = {}
+        for seat_id in inv["seat_ids"]:
+            assign[(cid, seat_id)] = str(plan["assignments"][seat_id])
+        outcomes.append((str(plan["plan_id"]), assign))
+    return outcomes
+
+
+def evaluate_guarantee(state, extra_invitations=(), extra_seats=()):
+    """Check the universal capacity / representative-time guarantee.
+
+    Returns ``{"capacity_conflicts": [...], "representative_conflicts": [...],
+    "worst_capacity": {(cid, sid): worst_count}}``.  The check is global across
+    cases because representative ids are universal.
+    """
+    sessions = _session_index(state)
+    seat_index = _seat_index(state, extra_seats)
+    pending = _pending_list(state, extra_invitations)
+
+    invited_seat = {}          # (cid, seat_id) -> (cid, inv)
+    for cid, inv in pending:
+        for seat_id in inv["seat_ids"]:
+            invited_seat[(cid, seat_id)] = (cid, inv)
+
+    # -- capacity: fixed seats + per-invitation worst usage per session ------
+    worst = {(cid, sid): 0 for (cid, sid) in sessions}
+    for (cid, seat_id), seat in seat_index.items():
+        if (cid, seat_id) in invited_seat:
+            continue
+        key = (cid, str(seat["session_id"]))
+        worst[key] = worst.get(key, 0) + 1
+
+    for cid, inv in pending:
+        per_session_max = {}
+        for _oid, assign in _inv_outcomes(cid, inv, seat_index):
+            usage = {}
+            for (scid, _seat), sid in assign.items():
+                key = (scid, sid)
+                usage[key] = usage.get(key, 0) + 1
+            for key, n in usage.items():
+                if n > per_session_max.get(key, 0):
+                    per_session_max[key] = n
+        for key, n in per_session_max.items():
+            worst[key] = worst.get(key, 0) + n
+
+    capacity_conflicts = []
+    for key, n in sorted(worst.items(), key=lambda k: (k[0][0], k[0][1])):
+        sess = sessions.get(key)
+        cap = sess["capacity"] if sess else None
+        if cap is not None and n > cap:
+            capacity_conflicts.append({
+                "type": "capacity",
+                "case_id": key[0],
+                "session_id": key[1],
+                "capacity": cap,
+                "worst_usage": n,
+            })
+
+    # -- representative time: no outcome combination may clash ---------------
+    # rep -> list of (seat, inv_or_None); seats of a pending invitation share
+    # its outcome choice and are therefore coupled.
+    rep_variables = {}
+    for (cid, seat_id), seat in seat_index.items():
+        rep_variables.setdefault(str(seat["representative_id"]), []).append(
+            (cid, seat, invited_seat.get((cid, seat_id), (None, None))[1]))
+
+    representative_conflicts = []
+    for rep in sorted(rep_variables):
+        variables = rep_variables[rep]
+        inv_order = []
+        inv_seen = set()
+        for _cid, _seat, inv in variables:
+            if inv is not None and inv["invitation_id"] not in inv_seen:
+                inv_seen.add(inv["invitation_id"])
+                inv_order.append(inv)
+        domains = []
+        inv_cid = {}
+        for inv in inv_order:
+            cid = inv["case_id"]
+            inv_cid[inv["invitation_id"]] = cid
+            domains.append(_inv_outcomes(cid, inv, seat_index))
+
+        found = None
+        for combo in itertools.product(*domains) if domains else [()]:
+            chosen = {inv["invitation_id"]: out
+                      for inv, out in zip(inv_order, combo)}
+            intervals = []
+            for cid, seat, inv in variables:
+                if inv is None:
+                    sid = str(seat["session_id"])
+                    outcome_id, inv_id = "confirmed", None
+                else:
+                    outcome_id, assign = chosen[inv["invitation_id"]]
+                    sid = assign[(cid, seat["seat_id"])]
+                    inv_id = inv["invitation_id"]
+                sess = sessions.get((cid, sid))
+                if sess is None:
+                    # validation at write time prevents this; keep the engine
+                    # total instead of raising inside a query.
+                    continue
+                intervals.append({
+                    "seat_id": seat["seat_id"], "case_id": cid,
+                    "representative_id": rep, "session_id": sid,
+                    "start_minute": sess["start_minute"],
+                    "end_minute": sess["end_minute"],
+                    "outcome": outcome_id, "invitation_id": inv_id,
+                })
+            clash = None
+            for i in range(len(intervals)):
+                for j in range(i + 1, len(intervals)):
+                    a, b = intervals[i], intervals[j]
+                    if intervals_overlap(a["start_minute"], a["end_minute"],
+                                         b["start_minute"], b["end_minute"]):
+                        clash = {"representative_id": rep,
+                                 "clashing_seats": [a, b]}
+                        break
+                if clash:
+                    break
+            if clash is not None:
+                found = clash
+                break
+        if found is not None:
+            representative_conflicts.append(found)
+
+    return {"capacity_conflicts": capacity_conflicts,
+            "representative_conflicts": representative_conflicts,
+            "worst_capacity": {("%s\x1f%s" % k): n for k, n in worst.items()}}
+
+
+def concrete_swap_conflicts(state, case_id, invitation, plan):
+    """Check the concrete state after applying one consensus plan.
+
+    Every other pending invitation stays at its current (keep-original)
+    assignment.  Returns ``(capacity_conflicts, representative_conflicts)``.
+    """
+    overrides = {}
+    for seat_id in invitation["seat_ids"]:
+        overrides[(case_id, seat_id)] = str(plan["assignments"][seat_id])
+    sessions = _session_index(state)
+    seat_index = _seat_index(state)
+    capacity_usage = {}
+    rep_intervals = {}
+    for (cid, seat_id), seat in seat_index.items():
+        sid = overrides.get((cid, seat_id), str(seat["session_id"]))
+        if cid == case_id:
+            capacity_usage[(cid, sid)] = capacity_usage.get((cid, sid), 0) + 1
+        sess = sessions.get((cid, sid))
+        if sess is not None:
+            rep_intervals.setdefault(str(seat["representative_id"]), []).append(
+                {"seat_id": seat_id, "case_id": cid, "session_id": sid,
+                 "start_minute": sess["start_minute"], "end_minute": sess["end_minute"]})
+    cap_conflicts = []
+    for key, n in sorted(capacity_usage.items()):
+        sess = sessions.get(key)
+        if sess is not None and n > sess["capacity"]:
+            cap_conflicts.append({"type": "capacity", "case_id": key[0],
+                                 "session_id": key[1], "capacity": sess["capacity"],
+                                 "worst_usage": n})
+    rep_conflicts = []
+    for rep in sorted(rep_intervals):
+        ivs = rep_intervals[rep]
+        for i in range(len(ivs)):
+            for j in range(i + 1, len(ivs)):
+                a, b = ivs[i], ivs[j]
+                if intervals_overlap(a["start_minute"], a["end_minute"],
+                                     b["start_minute"], b["end_minute"]):
+                    rep_conflicts.append({"type": "representative_time",
+                                          "representative_id": rep,
+                                          "clashing_seats": [a, b]})
+                    break
+            if rep_conflicts and rep_conflicts[-1]["representative_id"] == rep:
+                break
+    return cap_conflicts, rep_conflicts
+
+
+# ---------------------------------------------------------------------------
 # validation helpers
 # ---------------------------------------------------------------------------
 
@@ -398,7 +652,44 @@ class Service:
                               "current minute is %d, cannot move to %d"
                               % (self.state["now"], minute))
         self.state["now"] = minute
-        return 200, {"now": minute}
+        voided = self._settle_due_invitations()
+        return 200, {"now": minute, "voided_invitations": voided}
+
+    # -- reschedule settlement ---------------------------------------------
+
+    def _settle_due_invitations(self):
+        """Void every pending invitation whose reply deadline has arrived."""
+        now = self.state["now"]
+        voided = []
+        for case in self.state["cases"].values():
+            for inv in case.get("invitations", {}).values():
+                if inv.get("status") == PENDING and inv["deadline"] <= now:
+                    self._void_invitation(
+                        inv, "deadline_reached",
+                        {"deadline": inv["deadline"], "at_minute": now})
+                    voided.append({"case_id": case["case_id"],
+                                   "invitation_id": inv["invitation_id"],
+                                   "void_reason": "deadline_reached"})
+        return voided
+
+    def _void_invitation(self, inv, reason, detail):
+        inv["status"] = VOIDED
+        inv["void_reason"] = reason
+        inv["voided_at_minute"] = self.state["now"]
+        inv["void_detail"] = detail
+        return inv
+
+    def _void_invitations_for_district(self, case, did, detail):
+        """Void all pending invitations containing a seat of ``did``."""
+        voided = []
+        for inv in case.get("invitations", {}).values():
+            if inv.get("status") != PENDING:
+                continue
+            if any(snap["district_id"] == did for snap in inv["seats"].values()):
+                self._void_invitation(inv, "district_reopened",
+                                      dict(detail, district_id=did))
+                voided.append(inv["invitation_id"])
+        return voided
 
     # -- cases ------------------------------------------------------------
 
@@ -464,6 +755,12 @@ class Service:
             "credentials": {},
             "cred_seq": 0,
             "papers": {},
+            "sessions": {},
+            "session_seq": 0,
+            "seats": {},
+            "seat_seq": 0,
+            "invitations": {},
+            "inv_seq": 0,
         }
         self.state["cases"][cid] = case
         return 201, {"case_id": cid, "start_minute": start, "boards": boards,
@@ -498,9 +795,11 @@ class Service:
             "content": {"lo": lo, "hi": hi, "changes": changes},
             "at_minute": self.state["now"]})
         invalidated = self._recheck_credentials(case)
+        voided_invitations = self._void_for_invalidated_credentials(case, invalidated)
         return 201, {"case_id": cid, "group_id": gid,
                      "evidence_version": case["evidence_version"],
-                     "invalidated_credentials": invalidated}
+                     "invalidated_credentials": invalidated,
+                     "voided_invitations": voided_invitations}
 
     def correct(self, cid, payload):
         case = self._case(cid)
@@ -533,9 +832,24 @@ class Service:
             "previous": {"lo": cur["lo"], "hi": cur["hi"], "changes": cur["changes"]},
             "content": new_content, "at_minute": self.state["now"]})
         invalidated = self._recheck_credentials(case)
+        voided_invitations = self._void_for_invalidated_credentials(case, invalidated)
         return 200, {"case_id": cid, "group_id": gid, "action": action,
                      "evidence_version": case["evidence_version"],
-                     "invalidated_credentials": invalidated}
+                     "invalidated_credentials": invalidated,
+                     "voided_invitations": voided_invitations}
+
+    def _void_for_invalidated_credentials(self, case, invalidated_cred_ids):
+        """Evidence change reopening a district kills its pending invitations."""
+        voided = []
+        for cred_id in invalidated_cred_ids:
+            cred = case["credentials"].get(cred_id)
+            if cred is None:
+                continue
+            voided.extend(self._void_invitations_for_district(
+                case, cred["district_id"],
+                {"reason": "evidence_changed", "credential_id": cred_id,
+                 "evidence_version": case["evidence_version"]}))
+        return sorted(set(voided))
 
     def _recheck_credentials(self, case):
         """Re-prove every active credential against the new evidence."""
@@ -690,3 +1004,511 @@ class Service:
         case = self._case(cid)
         return 200, {"case_id": cid,
                      "papers": [case["papers"][k] for k in sorted(case["papers"])]}
+
+    # -- hearing sessions --------------------------------------------------
+
+    def register_session(self, cid, payload):
+        case = self._case(cid)
+        sid = _req_id(payload, "session_id")
+        if sid in case["sessions"]:
+            raise DomainError(409, "session_exists",
+                              "hearing session %r already exists" % sid)
+        start = _req_int(payload, "start_minute")
+        end = _req_int(payload, "end_minute")
+        capacity = _req_int(payload, "capacity")
+        if start >= end:
+            raise DomainError(400, "bad_session_interval",
+                              "session %r needs start_minute < end_minute "
+                              "(got %d..%d)" % (sid, start, end))
+        if capacity < 1:
+            raise DomainError(400, "bad_capacity",
+                              "session %r capacity must be a positive integer" % sid)
+        sess = {"session_id": sid, "start_minute": start, "end_minute": end,
+                "capacity": capacity, "created_at_minute": self.state["now"]}
+        case["sessions"][sid] = sess
+        return 201, {"session": self._session_view(case, sid)}
+
+    def list_sessions(self, cid):
+        case = self._case(cid)
+        self._settle_due_invitations()
+        sids = sorted(case["sessions"], key=lambda s: (
+            case["sessions"][s]["start_minute"], s))
+        return 200, {"case_id": cid,
+                     "sessions": [self._session_view(case, sid) for sid in sids]}
+
+    def session_detail(self, cid, sid):
+        case = self._case(cid)
+        self._settle_due_invitations()
+        if sid not in case["sessions"]:
+            raise DomainError(404, "no_such_session",
+                              "hearing session %r does not exist" % sid)
+        return 200, self._session_view(case, sid, with_seats=True)
+
+    def _session_view(self, case, sid, with_seats=False):
+        sess = dict(case["sessions"][sid])
+        seats_here = [dict(seat) for seat in case["seats"].values()
+                      if seat["session_id"] == sid]
+        seats_here.sort(key=lambda s: s["seat_id"])
+        sess["confirmed_count"] = len(seats_here)
+        sess["available_confirmed"] = sess["capacity"] - len(seats_here)
+        guarantee = evaluate_guarantee(self.state)
+        worst = guarantee["worst_capacity"].get("%s\x1f%s" % (case["case_id"], sid),
+                                               len(seats_here))
+        sess["worst_case_count"] = worst
+        sess["available_under_promises"] = sess["capacity"] - worst
+        pending_here = []
+        for inv in case["invitations"].values():
+            if inv["status"] != PENDING:
+                continue
+            max_use = 0
+            for oid, assign in _inv_outcomes(case["case_id"], inv,
+                                             _seat_index(self.state)):
+                use = sum(1 for (_c, _s), target in assign.items()
+                          if _c == case["case_id"] and target == sid)
+                max_use = max(max_use, use)
+            if max_use:
+                pending_here.append({"invitation_id": inv["invitation_id"],
+                                     "deadline": inv["deadline"],
+                                     "worst_usage": max_use})
+        sess["pending_promises"] = sorted(pending_here,
+                                          key=lambda p: p["invitation_id"])
+        if with_seats:
+            sess["seats"] = [self._seat_view(case, s) for s in seats_here]
+        return sess
+
+    # -- confirmed seats (representative + paper binding) -------------------
+
+    def register_seat(self, cid, payload):
+        self._settle_due_invitations()
+        case = self._case(cid)
+        sid = _req_id(payload, "session_id")
+        sess = case["sessions"].get(sid)
+        if sess is None:
+            raise DomainError(404, "no_such_session",
+                              "hearing session %r does not exist" % sid)
+        pid = _req_id(payload, "paper_id")
+        paper = case["papers"].get(pid)
+        if paper is None:
+            raise DomainError(404, "no_such_paper",
+                              "paper %r was never registered" % pid)
+        if paper["status"] != "accepted":
+            raise DomainError(409, "paper_not_accepted",
+                              "paper %r is %s; only accepted papers can hold a seat"
+                              % (pid, paper["status"]))
+        rep = _req_id(payload, "representative_id")
+        if not rep:
+            raise DomainError(400, "bad_representative",
+                              "representative_id must be a non-empty string")
+        raw_seat_id = payload.get("seat_id")
+        if raw_seat_id is None or str(raw_seat_id) == "":
+            # Tentative next id; the sequence counter advances only on commit.
+            seat_id = "SEAT-%d" % (case["seat_seq"] + 1)
+            generated = True
+        else:
+            seat_id = str(raw_seat_id)
+            generated = False
+
+        existing = case["seats"].get(seat_id)
+        content = {"paper_id": pid, "representative_id": rep, "session_id": sid}
+        if existing is not None:
+            if (existing["paper_id"], existing["representative_id"],
+                    existing["session_id"]) == (pid, rep, sid):
+                return 200, {"seat": self._seat_view(case, existing),
+                             "duplicate": True}
+            raise DomainError(409, "seat_id_conflict",
+                              "seat %r was already registered with different content"
+                              % seat_id)
+        for other in case["seats"].values():
+            if other["paper_id"] == pid:
+                raise DomainError(409, "paper_already_seated",
+                                  "paper %r is already bound to seat %r"
+                                  % (pid, other["seat_id"]),
+                                  {"paper_id": pid,
+                                   "existing_seat_id": other["seat_id"]})
+
+        # Precondition 1: the paper's district is currently stopped.
+        did = paper["district_id"]
+        active = [c for c in case["credentials"].values()
+                  if c["district_id"] == did and c["status"] == "active"]
+        if not active:
+            raise DomainError(409, "district_not_stopped",
+                              "paper %r belongs to district %r, which is "
+                              "collecting now; initial seats require an active "
+                              "stop" % (pid, did),
+                              {"paper_id": pid, "district_id": did})
+
+        # Precondition 2: the session has not started yet.
+        now = self.state["now"]
+        if now >= sess["start_minute"]:
+            raise DomainError(409, "session_started",
+                              "session %r started at minute %d; current minute "
+                              "is %d" % (sid, sess["start_minute"], now),
+                              {"session_id": sid,
+                               "start_minute": sess["start_minute"],
+                               "current_minute": now})
+
+        seat = {
+            "seat_id": seat_id, "case_id": cid, "paper_id": pid,
+            "district_id": did, "representative_id": rep,
+            "session_id": sid, "original_session_id": sid,
+            "created_at_minute": now,
+            "history": [{"at_minute": now, "kind": "issued",
+                         "from_session_id": None, "to_session_id": sid,
+                         "invitation_id": None, "plan_id": None}],
+        }
+        guarantee = evaluate_guarantee(self.state, extra_seats=[seat])
+        if guarantee["capacity_conflicts"] or guarantee["representative_conflicts"]:
+            raise DomainError(409, "seat_commit_conflict",
+                              "new seat %s cannot be honoured together with the "
+                              "confirmed seats and pending reschedule promises"
+                              % seat_id,
+                              self._conflict_details(guarantee))
+        if generated:
+            case["seat_seq"] += 1
+        case["seats"][seat_id] = seat
+        return 201, {"seat": self._seat_view(case, seat),
+                     "duplicate": False, "generated_seat_id": generated}
+
+    def list_seats(self, cid):
+        case = self._case(cid)
+        self._settle_due_invitations()
+        return 200, {"case_id": cid,
+                     "seats": [self._seat_view(case, seat)
+                               for seat in sorted(case["seats"].values(),
+                                                  key=lambda s: s["seat_id"])]}
+
+    def seat_detail(self, cid, seat_id):
+        case = self._case(cid)
+        self._settle_due_invitations()
+        seat = case["seats"].get(str(seat_id))
+        if seat is None:
+            raise DomainError(404, "no_such_seat",
+                              "seat %r does not exist" % seat_id)
+        return 200, self._seat_view(case, seat)
+
+    def _seat_view(self, case, seat):
+        view = dict(seat)
+        pending = next((inv["invitation_id"] for inv in case["invitations"].values()
+                        if inv["status"] == PENDING
+                        and seat["seat_id"] in inv["seat_ids"]), None)
+        view["pending_invitation_id"] = pending
+        sess = case["sessions"].get(seat["session_id"])
+        if sess is not None:
+            view["session_start_minute"] = sess["start_minute"]
+            view["session_end_minute"] = sess["end_minute"]
+            view["session_capacity"] = sess["capacity"]
+        return view
+
+    def representative_occupancy(self, rep_id):
+        """Cross-case view of one universal representative's seats/promises."""
+        rep_id = str(rep_id)
+        seats = []
+        for cid, case in self.state["cases"].items():
+            for seat in case["seats"].values():
+                if str(seat["representative_id"]) != rep_id:
+                    continue
+                view = self._seat_view(case, seat)
+                seats.append(view)
+        promises = []
+        for cid, case in self.state["cases"].items():
+            for inv in case["invitations"].values():
+                if inv["status"] != PENDING:
+                    continue
+                if any(snap["representative_id"] == rep_id
+                       for snap in inv["seats"].values()):
+                    promises.append({"case_id": cid,
+                                     "invitation_id": inv["invitation_id"],
+                                     "deadline": inv["deadline"],
+                                     "plans": inv["plans"]})
+        return 200, {"representative_id": rep_id, "seats": seats,
+                     "pending_promises": promises}
+
+    # -- reschedule invitations --------------------------------------------
+
+    def create_invitation(self, cid, payload):
+        self._settle_due_invitations()
+        case = self._case(cid)
+        now = self.state["now"]
+
+        iid_raw = payload.get("invitation_id")
+        iid_generated = iid_raw is None or str(iid_raw) == ""
+        if iid_generated:
+            # Tentative next id; the sequence counter advances only on commit.
+            iid = "INV-%d" % (case["inv_seq"] + 1)
+        else:
+            iid = str(iid_raw)
+        if iid in case["invitations"]:
+            raise DomainError(409, "invitation_exists",
+                              "reschedule invitation %r already exists" % iid)
+
+        raw_seats = _req(payload, "seat_ids")
+        if not isinstance(raw_seats, list) or not raw_seats:
+            raise DomainError(400, "bad_seat_ids",
+                              "seat_ids must be a non-empty list")
+        seat_ids = []
+        for s in raw_seats:
+            sid = str(s)
+            if sid in seat_ids:
+                raise DomainError(400, "duplicate_seat",
+                                  "seat %r listed more than once" % sid)
+            if sid not in case["seats"]:
+                raise DomainError(404, "no_such_seat",
+                                  "seat %r does not exist in case %r" % (sid, cid))
+            seat_ids.append(sid)
+
+        # A seat can belong to at most one pending invitation.
+        for inv in case["invitations"].values():
+            if inv["status"] != PENDING:
+                continue
+            overlap = [s for s in seat_ids if s in inv["seat_ids"]]
+            if overlap:
+                raise DomainError(409, "seat_already_invited",
+                                  "seat(s) %s already belong to pending "
+                                  "invitation %r" % (overlap, inv["invitation_id"]),
+                                  {"invitation_id": inv["invitation_id"],
+                                   "seat_ids": overlap})
+
+        deadline = _req_int(payload, "deadline")
+        if deadline <= now:
+            raise DomainError(400, "bad_deadline",
+                              "reply deadline %d must be after current minute %d"
+                              % (deadline, now),
+                              {"deadline": deadline, "current_minute": now})
+
+        raw_plans = _req(payload, "plans")
+        if not isinstance(raw_plans, list) or not raw_plans:
+            raise DomainError(400, "bad_plans",
+                              "plans must be a non-empty list of destination sets")
+        plans = []
+        plan_ids = set()
+        involved_sessions = set()
+        involved_districts = set()
+        for pi, raw_plan in enumerate(raw_plans):
+            if not isinstance(raw_plan, dict):
+                raise DomainError(400, "bad_plan", "plan #%d must be an object" % pi)
+            pid = _req_id(raw_plan, "plan_id")
+            if pid == REJECT_CHOICE:
+                raise DomainError(400, "bad_plan_id",
+                                  "plan id %r is reserved" % REJECT_CHOICE)
+            if pid in plan_ids:
+                raise DomainError(400, "duplicate_plan",
+                                  "plan_id %r appears twice" % pid)
+            plan_ids.add(pid)
+            assignments = _req(raw_plan, "assignments")
+            if not isinstance(assignments, dict):
+                raise DomainError(400, "bad_assignments",
+                                  "plan %r assignments must be an object" % pid)
+            norm = {}
+            for seat_id in seat_ids:
+                if seat_id not in assignments:
+                    raise DomainError(400, "missing_assignment",
+                                      "plan %r does not assign seat %r"
+                                      % (pid, seat_id))
+                target = str(assignments[seat_id])
+                if target not in case["sessions"]:
+                    raise DomainError(404, "no_such_session",
+                                      "plan %r targets unknown session %r"
+                                      % (pid, target))
+                norm[seat_id] = target
+                involved_sessions.add(target)
+            extra = [s for s in assignments if str(s) not in seat_ids]
+            if extra:
+                raise DomainError(400, "extra_assignment",
+                                  "plan %r assigns seats not in the invitation: %s"
+                                  % (pid, extra))
+            plans.append({"plan_id": pid, "assignments": norm})
+
+        # Original sessions and the districts of every listed seat.
+        seat_snapshots = {}
+        for seat_id in seat_ids:
+            seat = case["seats"][seat_id]
+            involved_sessions.add(seat["session_id"])
+            involved_districts.add(seat["district_id"])
+            seat_snapshots[seat_id] = {
+                "seat_id": seat_id,
+                "representative_id": seat["representative_id"],
+                "paper_id": seat["paper_id"],
+                "district_id": seat["district_id"],
+                "original_session_id": seat["session_id"],
+            }
+
+        # Deadline must strictly precede every involved session start.
+        for sid in sorted(involved_sessions):
+            start = case["sessions"][sid]["start_minute"]
+            if deadline >= start:
+                raise DomainError(400, "bad_deadline",
+                                  "deadline %d must be earlier than session %r "
+                                  "start %d" % (deadline, sid, start),
+                                  {"deadline": deadline, "session_id": sid,
+                                   "session_start_minute": start})
+
+        # Every involved district must currently be stopped.
+        not_stopped = []
+        for did in sorted(involved_districts):
+            active = [c for c in case["credentials"].values()
+                      if c["district_id"] == did and c["status"] == "active"]
+            if not active:
+                not_stopped.append(did)
+        if not_stopped:
+            raise DomainError(409, "district_not_stopped",
+                              "all involved districts must be stopped when the "
+                              "invitation is issued; collecting: %s" % not_stopped,
+                              {"districts": sorted(involved_districts),
+                               "not_stopped_districts": not_stopped})
+
+        inv = {
+            "invitation_id": iid, "case_id": cid,
+            "created_at_minute": now, "deadline": deadline,
+            "seat_ids": seat_ids, "seats": seat_snapshots,
+            "plans": plans,
+            "answers": {}, "answer_log": [],
+            "status": PENDING, "chosen_plan_id": None,
+            "fulfilled_at_minute": None, "settlement": None,
+            "void_reason": None, "voided_at_minute": None, "void_detail": None,
+        }
+
+        guarantee = evaluate_guarantee(self.state, extra_invitations=[inv])
+        if guarantee["capacity_conflicts"] or guarantee["representative_conflicts"]:
+            raise DomainError(409, "reschedule_conflict",
+                              "invitation %r is not redeemable under every "
+                              "combination of pending outcomes" % iid,
+                              self._conflict_details(guarantee))
+        if iid_generated:
+            case["inv_seq"] += 1
+        case["invitations"][iid] = inv
+        return 201, {"invitation": inv}
+
+    def answer_invitation(self, cid, iid, payload, op_id):
+        self._settle_due_invitations()
+        case = self._case(cid)
+        inv = case["invitations"].get(str(iid))
+        if inv is None:
+            raise DomainError(404, "no_such_invitation",
+                              "reschedule invitation %r does not exist" % iid)
+        if inv["status"] != PENDING:
+            raise DomainError(409, "invitation_closed",
+                              "invitation %r is already %s"
+                              % (iid, inv["status"]),
+                              {"invitation": inv, "status": inv["status"]})
+        rep = _req_id(payload, "representative_id")
+        participants = {snap["representative_id"] for snap in inv["seats"].values()}
+        if rep not in participants:
+            raise DomainError(400, "representative_not_participant",
+                              "representative %r has no seat in invitation %r"
+                              % (rep, iid),
+                              {"representative_id": rep,
+                               "participants": sorted(participants)})
+        choice = payload.get("choice", payload.get("plan_id"))
+        if choice is None:
+            raise DomainError(400, "missing_choice",
+                              "answer must carry 'choice' (a plan_id or %r)"
+                              % REJECT_CHOICE)
+        choice = str(choice)
+        now = self.state["now"]
+
+        if choice == REJECT_CHOICE:
+            self._record_answer(inv, rep, REJECT_CHOICE, now, op_id)
+            self._void_invitation(inv, "representative_rejected",
+                                  {"representative_id": rep, "at_minute": now})
+            return 200, {"invitation": inv, "fulfilled": False, "voided": True,
+                         "void_reason": "representative_rejected",
+                         "rejecting_representative": rep}
+
+        plan = next((p for p in inv["plans"] if p["plan_id"] == choice), None)
+        if plan is None:
+            raise DomainError(400, "bad_choice",
+                              "choice %r is not one of the offered plans" % choice,
+                              {"valid_choices": [p["plan_id"] for p in inv["plans"]]
+                                                + [REJECT_CHOICE]})
+
+        # Work out the answer map *after* this reply (a reply may be a change)
+        # and detect unanimity before mutating anything.
+        next_answers = dict(inv["answers"])
+        next_answers[rep] = {"choice": choice, "at_minute": now, "op_id": op_id}
+        answered = set(next_answers)
+        choices = {a["choice"] for a in next_answers.values()}
+        consensus_plan = None
+        if answered == participants and len(choices) == 1:
+            consensus_plan = next((p for p in inv["plans"]
+                                   if p["plan_id"] == next(iter(choices))), None)
+            if consensus_plan is None:
+                # Only possible if a stored answer names a since-removed plan,
+                # which the immutable invitation shape forbids.
+                raise DomainError(409, "consensus_plan_missing",
+                                  "unanimous choice no longer matches a plan")
+            cap_conf, rep_conf = concrete_swap_conflicts(
+                self.state, cid, inv, consensus_plan)
+            if cap_conf or rep_conf:
+                raise DomainError(409, "swap_conflict",
+                                  "consensus plan %r cannot be committed"
+                                  % consensus_plan["plan_id"],
+                                  {"capacity_conflicts": cap_conf,
+                                   "representative_conflicts": rep_conf})
+
+        # Commit the reply (overwriting the representative's previous choice
+        # and appending to the audit log), then settle the group if unanimous.
+        self._record_answer(inv, rep, choice, now, op_id)
+
+        if consensus_plan is not None:
+            choice = consensus_plan["plan_id"]
+            settlement = []
+            for seat_id in inv["seat_ids"]:
+                seat = case["seats"][seat_id]
+                from_sid = seat["session_id"]
+                to_sid = consensus_plan["assignments"][seat_id]
+                seat["session_id"] = to_sid
+                seat["history"].append({
+                    "at_minute": now, "kind": "reschedule",
+                    "from_session_id": from_sid, "to_session_id": to_sid,
+                    "invitation_id": iid, "plan_id": choice})
+                settlement.append({"seat_id": seat_id,
+                                    "representative_id": seat["representative_id"],
+                                    "paper_id": seat["paper_id"],
+                                    "from_session_id": from_sid,
+                                    "to_session_id": to_sid})
+            inv["status"] = FULFILLED
+            inv["chosen_plan_id"] = choice
+            inv["fulfilled_at_minute"] = now
+            inv["settlement"] = settlement
+            return 200, {"invitation": inv, "fulfilled": True,
+                         "voided": False, "plan_id": choice,
+                         "settlement": settlement}
+
+        missing = sorted(participants - answered)
+        return 200, {"invitation": inv, "fulfilled": False, "voided": False,
+                     "consensus": False, "answered_representatives": sorted(answered),
+                     "missing_representatives": missing}
+
+    @staticmethod
+    def _record_answer(inv, rep, choice, now, op_id):
+        inv["answers"][rep] = {"choice": choice, "at_minute": now, "op_id": op_id}
+        inv["answer_log"].append({"representative_id": rep, "choice": choice,
+                                  "at_minute": now, "op_id": op_id})
+
+    def list_invitations(self, cid):
+        case = self._case(cid)
+        self._settle_due_invitations()
+        return 200, {"case_id": cid,
+                     "invitations": [case["invitations"][k]
+                                     for k in sorted(case["invitations"])]}
+
+    def invitation_detail(self, cid, iid):
+        case = self._case(cid)
+        self._settle_due_invitations()
+        inv = case["invitations"].get(str(iid))
+        if inv is None:
+            raise DomainError(404, "no_such_invitation",
+                              "reschedule invitation %r does not exist" % iid)
+        return 200, inv
+
+    @staticmethod
+    def _conflict_details(guarantee):
+        return {
+            "capacity_conflicts": guarantee["capacity_conflicts"],
+            "representative_conflicts": guarantee["representative_conflicts"],
+            "conflicting_sessions": sorted({c["session_id"]
+                                            for c in guarantee["capacity_conflicts"]}),
+            "conflicting_representatives": sorted(
+                {c["representative_id"]
+                 for c in guarantee["representative_conflicts"]}),
+        }

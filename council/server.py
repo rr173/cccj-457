@@ -28,8 +28,20 @@ INDEX = {
         "POST /cases/{case_id}/papers",
         "GET  /cases/{case_id}/papers",
         "GET  /cases/{case_id}/papers/{paper_id}",
+        "POST /cases/{case_id}/papers/{paper_id}/seat",
         "GET  /cases/{case_id}/districts",
         "GET  /cases/{case_id}/districts/{district_id}/status",
+        "POST /cases/{case_id}/sessions",
+        "GET  /cases/{case_id}/sessions",
+        "GET  /cases/{case_id}/sessions/{session_id}",
+        "POST /cases/{case_id}/seats",
+        "GET  /cases/{case_id}/seats",
+        "GET  /cases/{case_id}/seats/{seat_id}",
+        "POST /cases/{case_id}/invitations",
+        "GET  /cases/{case_id}/invitations",
+        "GET  /cases/{case_id}/invitations/{invitation_id}",
+        "POST /cases/{case_id}/invitations/{invitation_id}/answers",
+        "GET  /representatives/{representative_id}/occupancy",
         "POST /clock",
         "GET  /clock",
     ],
@@ -63,10 +75,53 @@ class App:
              lambda body, cid: (*self.svc.list_papers(cid), {})),
             ("GET", re.compile(r"^/cases/([^/]+)/papers/([^/]+)$"),
              lambda body, cid, pid: (*self.svc.paper_detail(cid, pid), {})),
+            ("POST", re.compile(r"^/cases/([^/]+)/papers/([^/]+)/seat$"),
+             self.post_paper_seat),
+            ("POST", re.compile(r"^/cases/([^/]+)/papers/([^/]+)/representative$"),
+             self.post_paper_representative),
             ("GET", re.compile(r"^/cases/([^/]+)/districts$"),
              lambda body, cid: (*self.svc.list_districts(cid), {})),
             ("GET", re.compile(r"^/cases/([^/]+)/districts/([^/]+)/status$"),
              lambda body, cid, did: (*self.svc.district_status(cid, did), {})),
+            ("POST", re.compile(r"^/cases/([^/]+)/sessions$"), self.post_session),
+            ("GET", re.compile(r"^/cases/([^/]+)/sessions$"),
+             lambda body, cid: (*self.svc.list_sessions(cid), {})),
+            ("GET", re.compile(r"^/cases/([^/]+)/sessions/([^/]+)$"),
+             lambda body, cid, sid: (*self.svc.session_detail(cid, sid), {})),
+            # /hearings is an alias for /sessions
+            ("POST", re.compile(r"^/cases/([^/]+)/hearings$"), self.post_session),
+            ("GET", re.compile(r"^/cases/([^/]+)/hearings$"),
+             lambda body, cid: (*self.svc.list_sessions(cid), {})),
+            ("GET", re.compile(r"^/cases/([^/]+)/hearings/([^/]+)$"),
+             lambda body, cid, sid: (*self.svc.session_detail(cid, sid), {})),
+            ("POST", re.compile(r"^/cases/([^/]+)/seats$"), self.post_seat),
+            ("GET", re.compile(r"^/cases/([^/]+)/seats$"),
+             lambda body, cid: (*self.svc.list_seats(cid), {})),
+            ("GET", re.compile(r"^/cases/([^/]+)/seats/([^/]+)$"),
+             lambda body, cid, seat: (*self.svc.seat_detail(cid, seat), {})),
+            ("POST", re.compile(r"^/cases/([^/]+)/invitations$"),
+             self.post_invitation),
+            ("GET", re.compile(r"^/cases/([^/]+)/invitations$"),
+             lambda body, cid: (*self.svc.list_invitations(cid), {})),
+            ("GET", re.compile(r"^/cases/([^/]+)/invitations/([^/]+)$"),
+             lambda body, cid, iid: (*self.svc.invitation_detail(cid, iid), {})),
+            ("POST", re.compile(r"^/cases/([^/]+)/invitations/([^/]+)/answers$"),
+             self.post_answer),
+            ("POST", re.compile(r"^/cases/([^/]+)/invitations/([^/]+)/replies$"),
+             self.post_answer),
+            # /reschedules is an alias for /invitations
+            ("POST", re.compile(r"^/cases/([^/]+)/reschedules$"),
+             self.post_invitation),
+            ("GET", re.compile(r"^/cases/([^/]+)/reschedules$"),
+             lambda body, cid: (*self.svc.list_invitations(cid), {})),
+            ("GET", re.compile(r"^/cases/([^/]+)/reschedules/([^/]+)$"),
+             lambda body, cid, iid: (*self.svc.invitation_detail(cid, iid), {})),
+            ("POST", re.compile(r"^/cases/([^/]+)/reschedules/([^/]+)/answers$"),
+             self.post_answer),
+            ("POST", re.compile(r"^/cases/([^/]+)/reschedules/([^/]+)/replies$"),
+             self.post_answer),
+            ("GET", re.compile(r"^/representatives/([^/]+)/occupancy$"),
+             lambda body, rid: (*self.svc.representative_occupancy(rid), {})),
         ]
 
     def dispatch(self, method, path, body):
@@ -112,6 +167,37 @@ class App:
     def post_paper(self, body, cid):
         return self._mutation("/cases/%s/papers" % cid, body,
                               lambda p, op: self.svc.enter_paper(cid, p, op))
+
+    def post_paper_seat(self, body, cid, pid):
+        # Convenience alias: bind the seat directly from a paper path.
+        return self._mutation("/cases/%s/papers/%s/seat" % (cid, pid), body,
+                              lambda p, op: self.svc.register_seat(
+                                  cid, dict(p, paper_id=pid)))
+
+    def post_paper_representative(self, body, cid, pid):
+        # Alternative naming for the same paper-bound representative/seat
+        # registration (payload still carries representative_id/session_id).
+        return self._mutation("/cases/%s/papers/%s/representative" % (cid, pid),
+                              body,
+                              lambda p, op: self.svc.register_seat(
+                                  cid, dict(p, paper_id=pid)))
+
+    def post_session(self, body, cid):
+        return self._mutation("/cases/%s/sessions" % cid, body,
+                              lambda p, op: self.svc.register_session(cid, p))
+
+    def post_seat(self, body, cid):
+        return self._mutation("/cases/%s/seats" % cid, body,
+                              lambda p, op: self.svc.register_seat(cid, p))
+
+    def post_invitation(self, body, cid):
+        return self._mutation("/cases/%s/invitations" % cid, body,
+                              lambda p, op: self.svc.create_invitation(cid, p))
+
+    def post_answer(self, body, cid, iid):
+        return self._mutation(
+            "/cases/%s/invitations/%s/answers" % (cid, iid), body,
+            lambda p, op: self.svc.answer_invitation(cid, iid, p, op))
 
     def post_clock(self, body):
         if body.get("op_id") is not None:
